@@ -626,7 +626,8 @@ paths:
       operationId: create_feed_comment
       description: Up to 200 Unicode characters; nonblank. requested_reply_to may address a root or any reply in
         that same post. Retry with the identical UUID and body. 30 new comments/minute, 500/day; retries do not
-        consume the creation allowance.
+        consume the creation allowance. The response includes the current post comment count and its revision,
+        also on a successful replay.
       requestBody:
         required: true
         content:
@@ -661,7 +662,7 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/Comment'
+                $ref: '#/components/schemas/CommentCreation'
         default:
           $ref: '#/components/responses/RPCError'
   /rest/v1/rpc/edit_feed_comment:
@@ -1761,6 +1762,11 @@ components:
         comment_count:
           type: integer
           minimum: 0
+        comment_count_revision:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Post-local revision of comment_count, independent of content edits and reactions.
         repost_count:
           type: integer
           minimum: 0
@@ -1976,6 +1982,14 @@ components:
       description: 'Flat thread: root_id groups replies; reply_to supplies the addressed username without embedding
         it in text. Tombstones keep IDs and replies but mask text/author. Use version for edits, action_version for
         likes and post_version for the observed parent.'
+    CommentCreation:
+      allOf:
+      - $ref: '#/components/schemas/Comment'
+      - type: object
+        required: [post_comment_count, post_comment_count_revision]
+        properties:
+          post_comment_count: {type: integer, minimum: 0}
+          post_comment_count_revision: {type: integer, format: int64, minimum: 0}
     SocialCursor:
       type: object
       properties:
