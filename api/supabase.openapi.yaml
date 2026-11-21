@@ -1020,8 +1020,9 @@ paths:
   /rest/v1/rpc/get_friends_feed:
     post:
       operationId: get_friends_feed
-      description: All current mutual friends and explicitly followed authors, reverse chronology, including their accessible plain reposts and quotes; deduplicate
-        original IDs. Stable issued pages, 20-minute session, maximum 30/page. Current friendship and content access
+      description: All current mutual friends and explicitly followed authors, reverse chronology. Every accessible
+        repost or quote is a separate item with its own ID, even when several authors share the same publication.
+        Stable issued pages, 20-minute session, maximum 30/page. Current friendship and content access
         are rechecked. Interest reset invalidates the session (409). Feed receipts use surface friends and the existing
         telemetry/action RPCs.
       requestBody:
@@ -1245,9 +1246,9 @@ paths:
   /rest/v1/rpc/create_feed_repost:
     post:
       operationId: create_feed_repost
-      description: Empty text creates a plain reference without a new post or embedding; nonempty text creates a
-        quote post with its own caption embedding and live original. One active plain repost per author/original.
-        At most four reference edges. Posts, quotes and plain reposts share 12 creations/hour; deletion does not
+      description: Empty text creates a plain repost publication with its own ID and no caption embedding.
+        Nonempty text creates a quote with its own caption embedding. A plain repost selected as the target resolves
+        to its embedded publication. One active plain repost per author and resolved target. At most four reference edges. Posts, quotes and plain reposts share 12 creations/hour; deletion does not
         restore allowance. Quotes can carry formatting. Plain reposts require empty formatting. Quotes have no own photos.
       requestBody:
         required: true
@@ -1297,8 +1298,8 @@ paths:
   /rest/v1/rpc/delete_feed_repost:
     post:
       operationId: delete_feed_repost
-      description: Undo the owned repost using its ID/version (my_repost for a plain repost). Also soft-deletes
-        a quote post. Idempotent request UUID.
+      description: Undo the owned repost using its ID/version (my_repost for a plain repost) and soft-delete its
+        publication. Idempotent request UUID.
       requestBody:
         required: true
         content:
@@ -1757,8 +1758,10 @@ components:
           type: boolean
         original:
           $ref: '#/components/schemas/PostBase'
-          description: Only for quotes; recursive live original, maximum four reference edges. Access is rechecked for
-            every ancestor.
+          description: Embedded publication for plain reposts and quotes, with at most four reference edges.
+            Access is rechecked for every publication in the chain.
+        liked: {type: boolean, description: Current viewer's reaction when this publication is embedded.}
+        action_version: {type: integer, minimum: 0, description: Reaction version when this publication is embedded.}
         comment_count:
           type: integer
           minimum: 0
@@ -2149,10 +2152,9 @@ components:
           type: string
           format: uuid
         post_id:
-          oneOf:
-          - type: 'null'
-          - type: string
-            format: uuid
+          type: string
+          format: uuid
+          description: Publication ID used by getFeedPost for both plain reposts and quotes. Equals id.
         original_post_id:
           type: string
           format: uuid
@@ -2171,6 +2173,13 @@ components:
       - version
       - created_at
       - is_quote
+      example:
+        id: 79000000-0000-4000-8000-000000000006
+        post_id: 79000000-0000-4000-8000-000000000006
+        original_post_id: 79000000-0000-4000-8000-000000000005
+        version: 1
+        created_at: "2026-11-22T19:15:00Z"
+        is_quote: false
     ReportResult:
       type: object
       properties:
