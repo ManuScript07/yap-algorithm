@@ -1757,9 +1757,12 @@ components:
         is_repost:
           type: boolean
         original:
-          $ref: '#/components/schemas/PostBase'
+          oneOf:
+          - type: 'null'
+          - $ref: '#/components/schemas/PostBase'
           description: Embedded publication for plain reposts and quotes, with at most four reference edges.
-            Access is rechecked for every publication in the chain.
+            Each publication has independent visibility. An inaccessible or deleted attachment is null,
+            while an accessible repost or quote remains available with its own interactions.
         liked: {type: boolean, description: Current viewer's reaction when this publication is embedded.}
         action_version: {type: integer, minimum: 0, description: Reaction version when this publication is embedded.}
         comment_count:
