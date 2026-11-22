@@ -186,17 +186,21 @@ paths:
                   items: {$ref: '#/components/schemas/Event'}
       responses:
         '200':
-          description: Counts of accepted, duplicate and stale events, and current user revision.
+          description: Counts of accepted, duplicate and stale events, current user revision and confirmed view counts.
           content:
             application/json:
               schema:
                 type: object
-                required: [accepted, duplicates, stale, revision]
+                required: [accepted, duplicates, stale, revision, view_counts]
                 properties:
                   accepted: {type: integer}
                   duplicates: {type: integer}
                   stale: {type: integer}
                   revision: {type: integer, format: int64}
+                  view_counts:
+                    type: object
+                    description: Current public count by post UUID for accepted or replayed impressions with a valid delivery.
+                    additionalProperties: {type: integer, format: int64, minimum: 0}
         default: {$ref: '#/components/responses/RPCError'}
   /rest/v1/rpc/apply_feed_action:
     post:
