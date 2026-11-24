@@ -1,8 +1,10 @@
-"""Pinned CPU encoders for the offline image semantics comparison."""
+"""Pinned vision encoders with optional CUDA inference for images."""
 from __future__ import annotations
 
 from dataclasses import dataclass
 import hashlib
+from importlib.metadata import PackageNotFoundError, distribution
+import os
 from pathlib import Path
 
 from dataset import canonical, digest
@@ -46,6 +48,28 @@ VISION_WEIGHTS = "onnx/vision_model.onnx"
 TEXT_WEIGHTS = "onnx/text_model_int8.onnx"
 MAX_IMAGE_BYTES = 5 * 1024 * 1024
 MAX_IMAGE_PIXELS = 20_000_000
+CPU_PROVIDER = "CPUExecutionProvider"
+CUDA_PROVIDER = "CUDAExecutionProvider"
+IMAGE_DEVICES = ("cpu", "cuda", "auto")
+CUDA_TF32 = 0
+
+
+class CudaUnavailable(RuntimeError):
+    pass
+
+
+def preload_cuda_libraries(ort):
+    if os.name == "nt":
+        try:
+            cudnn_bin = distribution("nvidia-cudnn-cu12").locate_file("nvidia/cudnn/bin").resolve()
+        except PackageNotFoundError:
+            pass  # The loader may find a system installation.
+        else:
+            # cuDNN loads additional DLLs through the native Windows loader on first inference.
+            search_path = os.environ.get("PATH", "")
+            if cudnn_bin.is_dir() and str(cudnn_bin) not in search_path.split(os.pathsep):
+                os.environ["PATH"] = os.pathsep.join(filter(None, (str(cudnn_bin), search_path)))
+    ort.preload_dlls()
 
 
 def sha256(path):
@@ -110,7 +134,7 @@ def project(session, inputs, output, dimension, run_options=None):
 
 
 class VisionEncoder:
-    def __init__(self, model, files, threads):
+    def __init__(self, model, files, threads, *, device="cpu"):
         import onnxruntime as ort
         from transformers import AutoImageProcessor, AutoTokenizer
 
@@ -122,16 +146,56 @@ class VisionEncoder:
         self.processor = AutoImageProcessor.from_pretrained(
             files["preprocessor_config.json"].parent, local_files_only=True, trust_remote_code=False, use_fast=False,
         )
-        self.vision = self._session(VISION_WEIGHTS, model.image_output)
+        self.vision, self.device, self.cuda_fallback = self._image_session(device)
         self.text_model = None
         self.tokenizer = None
         self.tokenizer_type = AutoTokenizer
 
-    def _session(self, name, output):
+    def _image_session(self, device):
+        if device not in IMAGE_DEVICES:
+            raise ValueError("unsupported image device")
+        if device != "cpu":
+            try:
+                return self._cuda_session(), "cuda", None
+            except CudaUnavailable as error:
+                if device == "cuda":
+                    raise
+                fallback = str(error)
+        else:
+            fallback = None
+        return self._session(VISION_WEIGHTS, self.model.image_output), "cpu", fallback
+
+    def _cuda_session(self):
+        import onnxruntime as ort
+        from PIL import Image
+
+        if CUDA_PROVIDER not in ort.get_available_providers():
+            raise CudaUnavailable("CUDA provider unavailable; install the GPU runtime")
+        try:
+            preload_cuda_libraries(ort)
+            session = self._session(
+                VISION_WEIGHTS, self.model.image_output,
+                providers=[(CUDA_PROVIDER, {"use_tf32": CUDA_TF32}), CPU_PROVIDER],
+            )
+        except Exception as error:
+            raise CudaUnavailable(f"CUDA session initialization failed ({type(error).__name__})") from error
+        if session.get_providers()[0] != CUDA_PROVIDER:
+            raise CudaUnavailable("CUDA initialization selected CPU; check CUDA and cuDNN libraries")
+        # Prevent ONNX Runtime from silently replacing the whole session if an execution provider fails.
+        # CPU can still execute individual graph nodes assigned to it during initialization.
+        session.disable_fallback()
+        try:
+            with Image.new("RGB", (224, 224), (64, 128, 192)) as image:
+                self._project_images(session, [image])
+        except Exception as error:
+            raise CudaUnavailable(f"CUDA startup inference failed ({type(error).__name__})") from error
+        return session
+
+    def _session(self, name, output, *, providers=None):
         import onnxruntime as ort
 
         session = ort.InferenceSession(str(self.files[name]), sess_options=self.options,
-                                       providers=["CPUExecutionProvider"])
+                                       providers=providers if providers is not None else [CPU_PROVIDER])
         if output not in {item.name for item in session.get_outputs()}:
             raise ValueError(f"model lacks expected projected output: {output}")
         return session
@@ -141,8 +205,11 @@ class VisionEncoder:
 
         with ExitStack() as stack:
             images = [stack.enter_context(open_photo(source)) for source in sources]
-            inputs = self.processor(images=images, return_tensors="np")
-            return project(self.vision, inputs, self.model.image_output, self.model.dimension, run_options)
+            return self._project_images(self.vision, images, run_options)
+
+    def _project_images(self, session, images, run_options=None):
+        inputs = self.processor(images=images, return_tensors="np")
+        return project(session, inputs, self.model.image_output, self.model.dimension, run_options)
 
     def texts(self, texts):
         if self.text_model is None:

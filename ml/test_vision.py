@@ -1,19 +1,100 @@
 from pathlib import Path
 import base64
 import json
+import os
 import time
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
+from unittest.mock import Mock, patch
 
 import numpy as np
 
-from benchmark_vision import evaluate, fuse, photo_scores, scenarios
-from vision import open_photo, project
-from vision_worker import PreparedStorage
+from benchmark_vision import compare_image_vectors, evaluate, fuse, photo_scores, scenarios
+from vision import CPU_PROVIDER, CUDA_PROVIDER, CudaUnavailable, MODELS, VisionEncoder, open_photo, preload_cuda_libraries, project
+from vision_worker import PreparedStorage, Worker
 
 
 class VisionTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == "nt", "Windows DLL search path")
+    def test_cuda_prepares_the_process_search_path_for_packaged_cudnn(self):
+        ort = Mock()
+        with TemporaryDirectory() as folder, patch("vision.distribution") as distribution, patch.dict(os.environ):
+            cudnn_path = Path(folder).resolve()
+            distribution.return_value.locate_file.return_value = cudnn_path
+            preload_cuda_libraries(ort)
+            preload_cuda_libraries(ort)
+            entries = os.environ["PATH"].split(os.pathsep)
+            self.assertEqual(entries[0], str(cudnn_path))
+            self.assertEqual(entries.count(str(cudnn_path)), 1)
+            self.assertEqual(ort.preload_dlls.call_count, 2)
+
+    def test_image_device_selection_keeps_cpu_default_and_explicit_cuda_strict(self):
+        encoder = VisionEncoder.__new__(VisionEncoder)
+        encoder.model = MODELS["siglip2"]
+        cpu, cuda = object(), object()
+        encoder._session = Mock(return_value=cpu)
+        encoder._cuda_session = Mock(return_value=cuda)
+
+        self.assertEqual(encoder._image_session("cpu"), (cpu, "cpu", None))
+        encoder._cuda_session.assert_not_called()
+        self.assertEqual(encoder._image_session("auto"), (cuda, "cuda", None))
+        encoder._cuda_session.side_effect = CudaUnavailable("test startup failure")
+        self.assertEqual(encoder._image_session("auto"), (cpu, "cpu", "test startup failure"))
+        with self.assertRaisesRegex(CudaUnavailable, "test startup failure"):
+            encoder._image_session("cuda")
+
+    def test_cuda_rejects_a_cpu_session_and_probes_before_returning(self):
+        import onnxruntime as ort
+
+        encoder = VisionEncoder.__new__(VisionEncoder)
+        encoder.model = MODELS["siglip2"]
+        session = Mock()
+        encoder._session = Mock(return_value=session)
+        encoder._project_images = Mock()
+        with patch.object(ort, "get_available_providers", return_value=[CPU_PROVIDER]):
+            with self.assertRaisesRegex(CudaUnavailable, "provider unavailable"):
+                encoder._cuda_session()
+            encoder._session.assert_not_called()
+        with (patch.object(ort, "get_available_providers", return_value=[CUDA_PROVIDER, CPU_PROVIDER]),
+              patch.object(ort, "preload_dlls", create=True)):
+            session.get_providers.return_value = [CPU_PROVIDER]
+            with self.assertRaisesRegex(CudaUnavailable, "selected CPU"):
+                encoder._cuda_session()
+            encoder._project_images.assert_not_called()
+
+            session.get_providers.return_value = [CUDA_PROVIDER, CPU_PROVIDER]
+            encoder._project_images.side_effect = RuntimeError("test inference failure")
+            with self.assertRaisesRegex(CudaUnavailable, "startup inference failed"):
+                encoder._cuda_session()
+            session.disable_fallback.assert_called_once_with()
+            encoder._project_images.side_effect = None
+            self.assertIs(encoder._cuda_session(), session)
+
+    def test_inference_failure_retries_the_lease_without_publishing(self):
+        import hashlib
+
+        data = b"prepared photo"
+        checksum = hashlib.sha256(data).hexdigest()
+        job = {"id": "photo", "space": "pinned", "sha256": checksum, "path": "test/image.jpg", "bytes": len(data)}
+        db, storage, encoder = Mock(), Mock(), Mock()
+        db.execute.return_value.fetchone.return_value = (job,)
+        storage.read.return_value = data
+        encoder.images.side_effect = RuntimeError("GPU inference failed")
+        worker = Worker(db, storage, encoder, "pinned")
+
+        self.assertEqual(worker.once(), "retry")
+        self.assertEqual(db.execute.call_count, 2)
+        claimed_lease = db.execute.call_args_list[0].args[1][0]
+        self.assertEqual(db.execute.call_args.args,
+                         ("select recsys.retry_vision_photo(%s::uuid,%s,%s)", ("photo", claimed_lease, False)))
+        self.assertEqual(worker.cache, {})
+
+    def test_vector_comparison_checks_mixed_retrieval(self):
+        cpu = np.eye(12, dtype=np.float32)
+        self.assertEqual(compare_image_vectors(cpu, cpu)["mixed_top10_overlap_mean"], 1)
+        self.assertGreater(compare_image_vectors(cpu, -cpu)["max_cosine_distance"], 1)
+
     def test_storage_adapter_only_accepts_leased_derivative_path_shape(self):
         def token(role):
             data = json.dumps({"role": role, "exp": int(time.time()) + 3600}).encode()

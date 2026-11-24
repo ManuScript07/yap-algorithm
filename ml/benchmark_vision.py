@@ -210,6 +210,25 @@ def batches(fn, values, size):
     return np.concatenate([fn(values[start:start + size]) for start in range(0, len(values), size)])
 
 
+def compare_image_vectors(cpu, cuda):
+    import numpy as np
+
+    distances = 1 - np.clip(np.sum(cpu.astype(np.float64) * cuda, axis=1), -1, 1)
+    overlaps = []
+    cpu_scores, mixed_scores = cpu @ cpu.T, cuda @ cpu.T
+    np.fill_diagonal(cpu_scores, -np.inf)
+    np.fill_diagonal(mixed_scores, -np.inf)
+    k = min(10, len(cpu) - 1)
+    for reference, candidate in zip(cpu_scores, mixed_scores, strict=True):
+        cpu_top = np.argsort(-reference, kind="stable")[:k]
+        cuda_top = np.argsort(-candidate, kind="stable")[:k]
+        overlaps.append(len(set(cpu_top) & set(cuda_top)) / k)
+    return {"max_cosine_distance": float(max(distances)),
+            "max_abs_component_difference": float(np.max(np.abs(cpu - cuda))),
+            "mixed_top10_overlap_mean": float(np.mean(overlaps)),
+            "mixed_top10_overlap_min": float(min(overlaps))}
+
+
 def run(args):
     import numpy as np
     import onnxruntime as ort
@@ -222,7 +241,7 @@ def run(args):
     photos, queries = rows["photos"], rows["queries"]
     paths = [args.photos / row["filename"] for row in photos]
     start = time.perf_counter()
-    encoder = VisionEncoder(model, files, args.threads)
+    encoder = VisionEncoder(model, files, args.threads, device=args.device)
     ready = time.perf_counter()
     first = encoder.images(paths[:1])
     first_ms = (time.perf_counter() - ready) * 1000
@@ -233,6 +252,8 @@ def run(args):
     report = {
         "corpus": corpus, "model": args.model, "space": space, "threads": args.threads, "seed": args.seed,
         "platform": platform.platform(), "cpu": args.cpu,
+        "image_device": encoder.device, "image_providers": encoder.vision.get_providers(),
+        "text_device": "cpu",
         "versions": {"python": platform.python_version(), "numpy": np.__version__, "pillow": PIL.__version__,
                      "onnxruntime": ort.__version__, "transformers": transformers.__version__},
         "startup_ms": (ready - start) * 1000, "first_photo_ms": first_ms, "single_batch_cosine": agreement,
@@ -255,6 +276,11 @@ def run(args):
         report["both_towers_peak_rss_bytes"] = peak_rss_bytes()
         # Vision measurements are complete before the independent E5 reference is loaded.
         del encoder
+        if args.compare_cpu:
+            cpu_encoder = VisionEncoder(model, files, args.threads)
+            cpu_vectors = batches(cpu_encoder.images, paths, 8)
+            report["cpu_compatibility"] = compare_image_vectors(cpu_vectors, image_vectors)
+            del cpu_encoder
         report["posts"] = evaluate_posts(
             rows["documents"], queries, query_vectors,
             dict(zip([row["id"] for row in photos], image_vectors, strict=True)), args.threads,
@@ -271,6 +297,8 @@ def main():
     parser.add_argument("--photos", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--threads", type=int, default=2)
+    parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu", help="device for image inference")
+    parser.add_argument("--compare-cpu", action="store_true", help="compare CUDA images against the same CPU corpus")
     parser.add_argument("--seed", type=int, default=640)
     parser.add_argument("--cpu", default=platform.processor())
     parser.add_argument("--smoke", action="store_true")
@@ -280,6 +308,8 @@ def main():
     args = parser.parse_args()
     if not 1 <= args.threads <= 32 or args.smoke and args.pg:
         parser.error("threads must be 1–32 and smoke mode cannot use pgvector")
+    if args.compare_cpu and (args.device != "cuda" or args.smoke):
+        parser.error("--compare-cpu requires a full CUDA run")
     os.environ.update(USE_TORCH="0", HF_HUB_DISABLE_IMPLICIT_TOKEN="1", TRANSFORMERS_VERBOSITY="error",
                       TOKENIZERS_PARALLELISM="false", OPENBLAS_NUM_THREADS=str(args.threads))
     run(args)

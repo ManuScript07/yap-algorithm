@@ -423,6 +423,21 @@ $env:YAP_VISION_PYTHON = (Resolve-Path '.venv/Scripts/python.exe').Path
 ./scripts/test-supabase-local.ps1 -AppRoot $appRoot -Race -WithMedia -Run '^TestSupabaseLocalVision$'
 ```
 
+CUDA для SigLIP2 включается отдельно через `--device cuda`. По умолчанию воркер использует CPU. Режим `--device auto` пробует CUDA при запуске и выбирает CPU, если модель на CUDA недоступна. Строка готовности содержит запрошенное и фактически выбранное устройство. Ошибка расчёта после запуска возвращает задание в очередь. Чтобы вернуться к CPU, перезапустите воркер с `--device cpu`.
+
+Для NVIDIA подготовьте отдельное Python-окружение. CPU и GPU пакеты ONNX Runtime поставляют один модуль `onnxruntime`, поэтому в одном окружении следует устанавливать только один из них. Для версии 1.23.2 пакет GPU использует CUDA 12.8 и cuDNN 9. Установку библиотек обеспечивает вариант `[cuda,cudnn]`. [Требования к среде CUDA](https://onnxruntime.ai/docs/execution-providers/CUDA-ExecutionProvider.html#requirements).
+
+```powershell
+uv venv --python 3.12 .local/.venv-vision-cuda
+$baseLock = Join-Path $PWD '.local/vision-cuda-base.lock'
+Get-Content ml/requirements.lock | Where-Object { $_ -notmatch '^onnxruntime==' } | Set-Content $baseLock
+$cudaPython = '.local/.venv-vision-cuda/Scripts/python.exe'
+uv pip install --python $cudaPython -r $baseLock -r ml/requirements-benchmark.txt 'onnxruntime-gpu[cuda,cudnn]==1.23.2'
+& $cudaPython ml/vision_worker.py --device cuda
+```
+
+Для сравнения на одном корпусе передайте `--device cuda --compare-cpu` в `ml/benchmark_vision.py`. В отчёте будут указаны устройство и совпадение первых десяти соседей при поиске векторов GPU среди векторов CPU. Для сквозного теста на локальной Supabase передайте путь к GPU-интерпретатору через `YAP_VISION_PYTHON` и установите `YAP_VISION_TEST_DEVICE=cuda`. Сбросьте эту переменную перед повтором на CPU.
+
 Python читает только подготовленный `image.jpg` публичной публикации через приватный Storage. Права чтения действуют в пределах аренды задания. Отпечаток содержимого проверяется перед первым кодированием. В работе одно задание, с отдельными лимитами очереди и CPU. Записи, отложенные из-за заполненной очереди, подбираются с исходных фото. Операторский backfill вызывается отдельно через `recsys.enqueue_vision_backfill` с курсором из результата. Фото и обычная лента доступны во время ожидания модели.
 
 Визуальный профиль и поиск используют собственные 768-мерные векторы. Пилот добавляет максимум 32 кандидата без подписи в общий ограниченный пул «Для вас». Политика и пространство векторов записываются в снимок.

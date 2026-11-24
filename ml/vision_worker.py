@@ -15,7 +15,7 @@ from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 import uuid
 
-from vision import MAX_IMAGE_BYTES, MODELS, VisionEncoder, artifacts
+from vision import CudaUnavailable, IMAGE_DEVICES, MAX_IMAGE_BYTES, MODELS, VisionEncoder, artifacts
 
 
 ROLE = "yap_feed_vision_worker"
@@ -174,6 +174,7 @@ def main():
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--threads", type=int, choices=(1, 2), default=2)
+    parser.add_argument("--device", choices=IMAGE_DEVICES, default="cpu", help="device for SigLIP2 image inference")
     parser.add_argument("--max-jobs", type=int, help="stop at the given number of jobs or when the queue is idle")
     args = parser.parse_args()
     if args.max_jobs is not None and not 1 <= args.max_jobs <= 128:
@@ -190,8 +191,12 @@ def main():
         contract = db.execute("select recsys.vision_contract()").fetchone()[0]
         if contract["space"] != space["id"] or contract["dimension"] != model.dimension:
             raise ValueError("Supabase vision contract mismatch")
-        worker = Worker(db, storage, VisionEncoder(model, files, args.threads), space["id"])
-        print(json.dumps({"ready": True, "space": space["id"]}), flush=True)
+        encoder = VisionEncoder(model, files, args.threads, device=args.device)
+        worker = Worker(db, storage, encoder, space["id"])
+        ready = {"ready": True, "space": space["id"], "requested_device": args.device, "device": encoder.device}
+        if encoder.cuda_fallback:
+            ready["cuda_fallback"] = encoder.cuda_fallback
+        print(json.dumps(ready), flush=True)
         db.execute("select recsys.reconcile_vision_jobs()")
         last = time.monotonic()
         cleaned = last
@@ -222,6 +227,8 @@ if __name__ == "__main__":
         main()
     except KeyboardInterrupt:
         pass
+    except CudaUnavailable as error:
+        raise SystemExit(f"vision worker stopped: {error}") from None
     except Exception as error:
         # Connection errors can include hostnames, paths or SQL values.
         raise SystemExit("vision worker stopped: " + type(error).__name__) from None

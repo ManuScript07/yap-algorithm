@@ -211,10 +211,17 @@ func TestSupabaseLocalVision(t *testing.T) {
 	if python == "" {
 		t.Fatal("YAP_VISION_PYTHON must point to the local Python environment")
 	}
+	device := os.Getenv("YAP_VISION_TEST_DEVICE")
+	if device == "" {
+		device = "cpu"
+	}
+	if device != "cpu" && device != "cuda" {
+		t.Fatal("YAP_VISION_TEST_DEVICE must be cpu or cuda")
+	}
 	cache, _ := filepath.Abs("../.cache/huggingface")
 	runCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(runCtx, python, "ml/vision_worker.py", "--max-jobs", "2")
+	cmd := exec.CommandContext(runCtx, python, "ml/vision_worker.py", "--max-jobs", "2", "--device", device)
 	cmd.Dir = ".."
 	for _, entry := range os.Environ() {
 		name := strings.ToUpper(strings.SplitN(entry, "=", 2)[0])
@@ -226,7 +233,8 @@ func TestSupabaseLocalVision(t *testing.T) {
 	cmd.Env = append(cmd.Env, "VISION_DATABASE_URL="+dsn.String(), "SUPABASE_URL="+svc.url,
 		"SUPABASE_ANON_KEY="+svc.anon, "SUPABASE_VISION_TOKEN="+token, "HF_HOME="+cache)
 	out, err := cmd.CombinedOutput()
-	if err != nil || !strings.Contains(string(out), `"encoded": 1`) || !strings.Contains(string(out), `"cached": 1`) {
+	if err != nil || !strings.Contains(string(out), `"device": "`+device+`"`) ||
+		!strings.Contains(string(out), `"encoded": 1`) || !strings.Contains(string(out), `"cached": 1`) {
 		t.Fatalf("real vision worker or content cache failed: %v %s", err, out)
 	}
 	var indexed time.Time
