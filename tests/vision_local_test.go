@@ -176,6 +176,15 @@ func TestSupabaseLocalVision(t *testing.T) {
 	if read("feed-media", seed.path) != 200 || read("feed-media", private.path) == 200 || read("feed-uploads", seed.original) == 200 {
 		t.Fatal("Storage did not enforce the vision job boundary")
 	}
+	listRequest, err := json.Marshal(map[string]string{"prefix": seed.path[:strings.LastIndex(seed.path, "/")]})
+	if err != nil {
+		t.Fatal(err)
+	}
+	listed, status := svc.request("POST", "/storage/v1/object/list/feed-media", token, "application/json", listRequest)
+	var entries []json.RawMessage
+	if status != http.StatusOK || json.Unmarshal(listed, &entries) != nil || entries == nil || len(entries) != 0 {
+		t.Fatalf("vision listing must return an empty array even during an active lease (HTTP %d)", status)
+	}
 	var concurrentClaim []byte
 	if err := p.QueryRow(ctx, "select recsys.claim_vision_photo($1)", domain.UUID()).Scan(&concurrentClaim); err != nil || concurrentClaim != nil {
 		t.Fatal("second worker received a job while the global vision slot was occupied", err)
