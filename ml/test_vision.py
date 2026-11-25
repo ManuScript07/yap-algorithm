@@ -12,7 +12,7 @@ import numpy as np
 
 from benchmark_vision import compare_image_vectors, evaluate, fuse, photo_scores, scenarios
 from vision import CPU_PROVIDER, CUDA_PROVIDER, CudaUnavailable, MODELS, VisionEncoder, open_photo, preload_cuda_libraries, project
-from vision_worker import PreparedStorage, Worker
+from vision_worker import PreparedStorage, VisionTokenExpiring, Worker
 
 
 class VisionTests(unittest.TestCase):
@@ -89,6 +89,23 @@ class VisionTests(unittest.TestCase):
         self.assertEqual(db.execute.call_args.args,
                          ("select recsys.retry_vision_photo(%s::uuid,%s,%s)", ("photo", claimed_lease, False)))
         self.assertEqual(worker.cache, {})
+
+    def test_worker_stops_before_claim_when_storage_token_needs_renewal(self):
+        token_body = json.dumps({"role": "yap_feed_vision_worker", "exp": 2000}).encode()
+        token = "header." + base64.urlsafe_b64encode(token_body).decode().rstrip("=") + ".signature"
+        with patch("vision_worker.time.time", return_value=1000):
+            storage = PreparedStorage("http://127.0.0.1:54321", "sb_publishable_test", token)
+        db = Mock()
+        db.execute.return_value.fetchone.return_value = (None,)
+        worker = Worker(db, storage, Mock(), "pinned")
+        with patch("vision_worker.time.time", return_value=1939):
+            self.assertEqual(worker.once(), "idle")
+        db.reset_mock()
+        for now in (1940, 2001):
+            with self.subTest(now=now), patch("vision_worker.time.time", return_value=now):
+                with self.assertRaises(VisionTokenExpiring):
+                    worker.once()
+                db.execute.assert_not_called()
 
     def test_vector_comparison_checks_mixed_retrieval(self):
         cpu = np.eye(12, dtype=np.float32)

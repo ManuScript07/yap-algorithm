@@ -22,6 +22,10 @@ ROLE = "yap_feed_vision_worker"
 PATH = re.compile(r"[a-z0-9-]+(?:/[a-z0-9-]+)*/image\.jpg")
 
 
+class VisionTokenExpiring(ValueError):
+    pass
+
+
 class InvalidDerivative(ValueError):
     pass
 
@@ -62,14 +66,20 @@ class PreparedStorage:
                 )):
             raise ValueError("invalid Supabase Storage origin")
         payload = claims(token)
-        if (payload.get("role") != ROLE or not isinstance(payload.get("exp"), int)
-                or payload["exp"] <= time.time() + 60):
-            raise ValueError("an unexpired vision-only Storage JWT is required")
+        if payload.get("role") != ROLE or type(payload.get("exp")) is not int:
+            raise ValueError("a vision-only Storage JWT with an expiry is required")
+        self.expires_at = payload["exp"]
+        self.require_valid_token()
         if not (key.startswith("sb_publishable_") or claims(key).get("role") == "anon"):
             raise ValueError("a publishable Storage key is required")
         self.endpoint = endpoint.rstrip("/")
         self.headers = {"Authorization": "Bearer " + token, "apikey": key}
         self.client = build_opener(NoRedirect)
+
+    def require_valid_token(self):
+        # Leave enough time for the 45-second lease to finish.
+        if self.expires_at <= time.time() + 60:
+            raise VisionTokenExpiring("renew the vision Storage JWT before restarting")
 
     def read(self, path, size):
         if len(path) > 300 or PATH.fullmatch(path) is None or not 1 <= size <= MAX_IMAGE_BYTES:
@@ -146,6 +156,7 @@ class Worker:
     def once(self):
         from PIL import UnidentifiedImageError
 
+        self.storage.require_valid_token()
         lease = uuid.uuid4()
         job = self.db.execute("select recsys.claim_vision_photo(%s)", (lease,)).fetchone()[0]
         if job is None:
@@ -227,7 +238,7 @@ if __name__ == "__main__":
         main()
     except KeyboardInterrupt:
         pass
-    except CudaUnavailable as error:
+    except (CudaUnavailable, VisionTokenExpiring) as error:
         raise SystemExit(f"vision worker stopped: {error}") from None
     except Exception as error:
         # Connection errors can include hostnames, paths or SQL values.
