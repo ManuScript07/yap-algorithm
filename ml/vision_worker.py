@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import base64
 from collections import Counter, OrderedDict
+from contextlib import contextmanager
 import hashlib
 import ipaddress
 import json
@@ -157,9 +158,79 @@ def connect(dsn):
     return db
 
 
+class PostgresVisionQueue:
+    def __init__(self, db):
+        self.db = db
+
+    def contract(self):
+        return self.db.execute("select recsys.vision_contract()").fetchone()[0]
+
+    def claim(self):
+        lease = uuid.uuid4()
+        job = self.db.execute("select recsys.claim_vision_photo(%s)", (lease,)).fetchone()[0]
+        return {**job, "lease": lease} if job is not None else None
+
+    def complete(self, job, vector):
+        return self.db.execute("""
+            select recsys.complete_vision_photo(%s::uuid,%s,%s,%s,%s::extensions.vector)
+        """, (job["id"], job["lease"], job["sha256"], job["space"], vector)).fetchone()[0]
+
+    def retry(self, job, terminal):
+        self.db.execute("select recsys.retry_vision_photo(%s::uuid,%s,%s)",
+                        (job["id"], job["lease"], terminal))
+
+    def maintenance(self, cleanup=False):
+        self.db.execute("select recsys.reconcile_vision_jobs()")
+        if cleanup:
+            self.db.execute("select recsys.cleanup_vision_pilot()")
+        return self.db.execute("select recsys.refresh_vision_pilot()").fetchone()[0]
+
+
+class HTTPSVisionQueue:
+    def __init__(self, storage):
+        self.storage = storage
+
+    def _run(self, action, **args):
+        request = Request(self.storage.gateway + "/queue/vision/" + action,
+                          data=json.dumps(args, separators=(",", ":")).encode(),
+                          headers={**self.storage.headers, "Content-Type": "application/json"})
+        with self.storage._open(request) as response:
+            body = response.read(8193)
+        if len(body) > 8192:
+            raise ValueError("invalid vision queue response")
+        return json.loads(body)
+
+    def contract(self):
+        return self._run("contract")
+
+    def claim(self):
+        return self._run("claim")
+
+    def complete(self, job, vector):
+        return self._run("complete", requested_photo=job["id"], requested_lease=job["lease"],
+                         requested_sha=job["sha256"], requested_space=job["space"],
+                         requested_vector=vector)
+
+    def retry(self, job, terminal):
+        self._run("retry", requested_photo=job["id"], requested_lease=job["lease"],
+                  requested_terminal=terminal)
+
+    def maintenance(self, cleanup=False):
+        return self._run("maintenance", requested_cleanup=cleanup)
+
+
+@contextmanager
+def configured_queue(storage):
+    if storage.gateway:
+        yield HTTPSVisionQueue(storage)
+    else:
+        with connect(os.environ.get("VISION_DATABASE_URL", "")) as db:
+            yield PostgresVisionQueue(db)
+
+
 class Worker:
-    def __init__(self, db, storage, encoder, space):
-        self.db, self.storage, self.encoder, self.space = db, storage, encoder, space
+    def __init__(self, queue, storage, encoder, space):
+        self.queue, self.storage, self.encoder, self.space = queue, storage, encoder, space
         self.cache = OrderedDict()
 
     def _embedding(self, job):
@@ -194,31 +265,25 @@ class Worker:
         from PIL import UnidentifiedImageError
 
         self.storage.require_valid_token()
-        lease = uuid.uuid4()
-        job = self.db.execute("select recsys.claim_vision_photo(%s)", (lease,)).fetchone()[0]
+        job = self.queue.claim()
         if job is None:
             return "idle"
         try:
             if job["space"] != self.space:
                 raise RuntimeError("vision space changed")
             vector, cached = self._embedding(job)
-            complete = self.db.execute("""
-                select recsys.complete_vision_photo(%s::uuid,%s,%s,%s,%s::extensions.vector)
-            """, (job["id"], lease, job["sha256"], self.space, vector)).fetchone()[0]
+            complete = self.queue.complete(job, vector)
             return ("cached" if cached else "encoded") if complete else "stale"
         except (InvalidDerivative, UnidentifiedImageError):
-            self.retry(job["id"], lease, True)
+            self.queue.retry(job, True)
             return "rejected"
         except VisionStorageKeyRejected:
-            self.retry(job["id"], lease, False)
+            # A revoked gateway key cannot release a lease. The queue will
+            # reclaim this job after its original expiry.
             raise
         except Exception:
-            self.retry(job["id"], lease, False)
+            self.queue.retry(job, False)
             return "retry"
-
-    def retry(self, photo, lease, terminal):
-        self.db.execute("select recsys.retry_vision_photo(%s::uuid,%s,%s)", (photo, lease, terminal))
-
 
 def main():
     from model_artifacts import VISION_SPACE
@@ -240,17 +305,17 @@ def main():
                               os.environ.get("SUPABASE_VISION_TOKEN", ""),
                               gateway_key=os.environ.get("VISION_STORAGE_GATEWAY_KEY", ""))
     storage.check()
-    with connect(os.environ.get("VISION_DATABASE_URL", "")) as db:
-        contract = db.execute("select recsys.vision_contract()").fetchone()[0]
+    with configured_queue(storage) as queue:
+        contract = queue.contract()
         if contract["space"] != space["id"] or contract["dimension"] != model.dimension:
             raise ValueError("Supabase vision contract mismatch")
         encoder = VisionEncoder(model, files, args.threads, device=args.device)
-        worker = Worker(db, storage, encoder, space["id"])
+        worker = Worker(queue, storage, encoder, space["id"])
         ready = {"ready": True, "space": space["id"], "requested_device": args.device, "device": encoder.device}
         if encoder.cuda_fallback:
             ready["cuda_fallback"] = encoder.cuda_fallback
         print(json.dumps(ready), flush=True)
-        db.execute("select recsys.reconcile_vision_jobs()")
+        queue.maintenance()
         last = time.monotonic()
         cleaned = last
         counts = Counter()
@@ -261,16 +326,15 @@ def main():
             processed += status != "idle"
             done = args.max_jobs is not None and (status == "idle" or processed >= args.max_jobs)
             if done or time.monotonic() - last >= 5:
-                db.execute("select recsys.reconcile_vision_jobs()")
-                refreshed = db.execute("select recsys.refresh_vision_pilot()").fetchone()[0]
+                cleanup = time.monotonic() - cleaned >= 30
+                refreshed = queue.maintenance(cleanup)
+                if cleanup:
+                    cleaned = time.monotonic()
                 print(json.dumps({"jobs": counts, "refreshes": refreshed}), flush=True)
                 counts.clear()
                 last = time.monotonic()
             if done:
                 return
-            if time.monotonic() - cleaned >= 30:
-                db.execute("select recsys.cleanup_vision_pilot()")
-                cleaned = time.monotonic()
             if status == "idle":
                 time.sleep(0.5)
 

@@ -12,7 +12,7 @@ import numpy as np
 
 from benchmark_vision import compare_image_vectors, evaluate, fuse, photo_scores, scenarios
 from vision import CPU_PROVIDER, CUDA_PROVIDER, CudaUnavailable, MODELS, VisionEncoder, open_photo, preload_cuda_libraries, project
-from vision_worker import PreparedStorage, VisionStorageKeyRejected, VisionTokenExpiring, Worker
+from vision_worker import PostgresVisionQueue, PreparedStorage, VisionStorageKeyRejected, VisionTokenExpiring, Worker
 
 
 class VisionTests(unittest.TestCase):
@@ -81,7 +81,7 @@ class VisionTests(unittest.TestCase):
         db.execute.return_value.fetchone.return_value = (job,)
         storage.read.return_value = data
         encoder.images.side_effect = RuntimeError("GPU inference failed")
-        worker = Worker(db, storage, encoder, "pinned")
+        worker = Worker(PostgresVisionQueue(db), storage, encoder, "pinned")
 
         self.assertEqual(worker.once(), "retry")
         self.assertEqual(db.execute.call_count, 2)
@@ -97,7 +97,7 @@ class VisionTests(unittest.TestCase):
             storage = PreparedStorage("http://127.0.0.1:54321", "sb_publishable_test", token)
         db = Mock()
         db.execute.return_value.fetchone.return_value = (None,)
-        worker = Worker(db, storage, Mock(), "pinned")
+        worker = Worker(PostgresVisionQueue(db), storage, Mock(), "pinned")
         with patch("vision_worker.time.time", return_value=1939):
             self.assertEqual(worker.once(), "idle")
         db.reset_mock()
@@ -107,17 +107,15 @@ class VisionTests(unittest.TestCase):
                     worker.once()
                 db.execute.assert_not_called()
 
-    def test_worker_releases_current_job_and_stops_after_storage_key_revoked(self):
+    def test_worker_stops_after_storage_key_revoked(self):
         db, storage = Mock(), Mock()
         job = {"id": "photo", "space": "pinned", "sha256": "digest", "path": "image.jpg", "bytes": 1}
         db.execute.return_value.fetchone.return_value = (job,)
         storage.read.side_effect = VisionStorageKeyRejected()
-        worker = Worker(db, storage, Mock(), "pinned")
+        worker = Worker(PostgresVisionQueue(db), storage, Mock(), "pinned")
         with self.assertRaises(VisionStorageKeyRejected):
             worker.once()
-        lease = db.execute.call_args_list[0].args[1][0]
-        self.assertEqual(db.execute.call_count, 2)
-        self.assertEqual(db.execute.call_args.args[1], ("photo", lease, False))
+        self.assertEqual(db.execute.call_count, 1)
 
     def test_vector_comparison_checks_mixed_retrieval(self):
         cpu = np.eye(12, dtype=np.float32)

@@ -210,12 +210,6 @@ func TestSupabaseLocalVision(t *testing.T) {
 		t.Fatalf("expired lease was accepted: %v", err)
 	}
 
-	login := "vision_test_" + strings.ReplaceAll(domain.UUID(), "-", "")
-	password := domain.UUID()
-	sbExec(t, p, fmt.Sprintf("create role %s login password '%s' connection limit 1 in role yap_feed_vision_worker", login, password))
-	t.Cleanup(func() { sbExec(t, p, "drop role "+login) })
-	dsn, _ := url.Parse(os.Getenv("YAP_SUPABASE_LOCAL_ADMIN_DSN"))
-	dsn.User = url.UserPassword(login, password)
 	python := os.Getenv("YAP_VISION_PYTHON")
 	if python == "" {
 		t.Fatal("YAP_VISION_PYTHON must point to the local Python environment")
@@ -247,9 +241,15 @@ func TestSupabaseLocalVision(t *testing.T) {
 		origin = testStorageGatewayOrigin
 		cmd.Env = append(cmd.Env, "VISION_STORAGE_GATEWAY_KEY="+key)
 	} else {
-		cmd.Env = append(cmd.Env, "SUPABASE_VISION_TOKEN="+token)
+		login := "vision_test_" + strings.ReplaceAll(domain.UUID(), "-", "")
+		password := domain.UUID()
+		sbExec(t, p, fmt.Sprintf("create role %s login password '%s' connection limit 1 in role yap_feed_vision_worker", login, password))
+		t.Cleanup(func() { sbExec(t, p, "drop role "+login) })
+		dsn, _ := url.Parse(os.Getenv("YAP_SUPABASE_LOCAL_ADMIN_DSN"))
+		dsn.User = url.UserPassword(login, password)
+		cmd.Env = append(cmd.Env, "SUPABASE_VISION_TOKEN="+token, "VISION_DATABASE_URL="+dsn.String())
 	}
-	cmd.Env = append(cmd.Env, "VISION_DATABASE_URL="+dsn.String(), "SUPABASE_URL="+origin,
+	cmd.Env = append(cmd.Env, "SUPABASE_URL="+origin,
 		"SUPABASE_ANON_KEY="+svc.anon, "HF_HOME="+cache)
 	out, err := cmd.CombinedOutput()
 	if err != nil || !strings.Contains(string(out), `"device": "`+device+`"`) ||
