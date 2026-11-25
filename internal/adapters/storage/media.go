@@ -18,6 +18,7 @@ import (
 type Media struct {
 	base, key, token string
 	client           *http.Client
+	expiresAt        time.Time
 }
 
 func NewMedia(endpoint, key, token string) (*Media, error) {
@@ -48,11 +49,13 @@ func NewMedia(endpoint, key, token string) (*Media, error) {
 	if err != nil || claims.Role != "yap_feed_media_worker" || claims.Expires <= time.Now().Unix()+60 {
 		return nil, errors.New("Storage token must be unexpired and restricted to yap_feed_media_worker")
 	}
-	return &Media{base: strings.TrimRight(endpoint, "/") + "/storage/v1", key: key, token: token,
+	return &Media{base: strings.TrimRight(endpoint, "/") + "/storage/v1", key: key, token: token, expiresAt: time.Unix(claims.Expires, 0),
 		client: &http.Client{Timeout: 20 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		}}}, nil
 }
+
+func (s *Media) TokenExpiresAt() time.Time { return s.expiresAt }
 
 func objectPath(bucket, path string) (string, error) {
 	if bucket != "feed-uploads" && bucket != "feed-media" || path == "" || len(path) > 300 {

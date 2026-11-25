@@ -21,6 +21,18 @@ import (
 	"yap-algorithm/internal/application"
 )
 
+const mediaJobTimeout = 90 * time.Second
+
+var errTokenExpiring = errors.New("renew the media Storage JWT before restarting")
+
+func mediaJobDeadline(now, expiresAt time.Time) (time.Time, error) {
+	deadline := now.Add(mediaJobTimeout)
+	if !deadline.Before(expiresAt) {
+		return time.Time{}, errTokenExpiring
+	}
+	return deadline, nil
+}
+
 func run(parent context.Context, concurrency int, once, retry, status bool) error {
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
@@ -46,6 +58,9 @@ func run(parent context.Context, concurrency int, once, retry, status bool) erro
 	if err != nil {
 		return err
 	}
+	if _, err := mediaJobDeadline(time.Now(), objects.TokenExpiresAt()); err != nil {
+		return err
+	}
 	if err := repo.Register(ctx, concurrency); err != nil {
 		return err
 	}
@@ -59,6 +74,7 @@ func run(parent context.Context, concurrency int, once, retry, status bool) erro
 	var workers sync.WaitGroup
 	var failed atomic.Bool
 	var heartbeatLost atomic.Bool
+	var tokenExpiring atomic.Bool
 	heartbeatDone := make(chan struct{})
 	go func() {
 		defer close(heartbeatDone)
@@ -96,7 +112,12 @@ func run(parent context.Context, concurrency int, once, retry, status bool) erro
 			defer workers.Done()
 			pipeline := application.Pipeline{Processors: []application.Processor{processor, cleaner}}
 			for ctx.Err() == nil {
-				jobCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
+				deadline, err := mediaJobDeadline(time.Now(), objects.TokenExpiresAt())
+				if err != nil {
+					tokenExpiring.Store(true)
+					return
+				}
+				jobCtx, cancel := context.WithDeadline(ctx, deadline)
 				worked, err := pipeline.Once(jobCtx)
 				cancel()
 				if err != nil && ctx.Err() == nil {
@@ -123,6 +144,9 @@ func run(parent context.Context, concurrency int, once, retry, status bool) erro
 	for {
 		select {
 		case <-done:
+			if tokenExpiring.Load() {
+				return errTokenExpiring
+			}
 			if heartbeatLost.Load() {
 				return errors.New("media worker registration lost")
 			}
