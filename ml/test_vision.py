@@ -12,7 +12,7 @@ import numpy as np
 
 from benchmark_vision import compare_image_vectors, evaluate, fuse, photo_scores, scenarios
 from vision import CPU_PROVIDER, CUDA_PROVIDER, CudaUnavailable, MODELS, VisionEncoder, open_photo, preload_cuda_libraries, project
-from vision_worker import PreparedStorage, VisionTokenExpiring, Worker
+from vision_worker import PreparedStorage, VisionStorageKeyRejected, VisionTokenExpiring, Worker
 
 
 class VisionTests(unittest.TestCase):
@@ -106,6 +106,18 @@ class VisionTests(unittest.TestCase):
                 with self.assertRaises(VisionTokenExpiring):
                     worker.once()
                 db.execute.assert_not_called()
+
+    def test_worker_releases_current_job_and_stops_after_storage_key_revoked(self):
+        db, storage = Mock(), Mock()
+        job = {"id": "photo", "space": "pinned", "sha256": "digest", "path": "image.jpg", "bytes": 1}
+        db.execute.return_value.fetchone.return_value = (job,)
+        storage.read.side_effect = VisionStorageKeyRejected()
+        worker = Worker(db, storage, Mock(), "pinned")
+        with self.assertRaises(VisionStorageKeyRejected):
+            worker.once()
+        lease = db.execute.call_args_list[0].args[1][0]
+        self.assertEqual(db.execute.call_count, 2)
+        self.assertEqual(db.execute.call_args.args[1], ("photo", lease, False))
 
     def test_vector_comparison_checks_mixed_retrieval(self):
         cpu = np.eye(12, dtype=np.float32)

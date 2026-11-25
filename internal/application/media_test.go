@@ -30,15 +30,15 @@ func (*mediaMemory) ClaimCleanup(context.Context) (MediaCleanupJob, bool, error)
 }
 func (*mediaMemory) CompleteCleanup(context.Context, MediaCleanupJob, bool) error { return nil }
 func (*mediaMemory) Maintenance(context.Context, bool) error                      { return nil }
-func (*mediaMemory) Download(context.Context, string) ([]byte, error)             { return []byte{1}, nil }
-func (m *mediaMemory) Upload(context.Context, string, []byte) error {
+func (*mediaMemory) DownloadSource(context.Context, PhotoJob) ([]byte, error)     { return []byte{1}, nil }
+func (m *mediaMemory) UploadDerivatives(context.Context, PhotoJob, PreparedPhoto) error {
 	m.uploads++
 	if m.storageError {
 		return errors.New("temporary storage outage")
 	}
 	return nil
 }
-func (*mediaMemory) Delete(context.Context, string, string) error { return nil }
+func (*mediaMemory) DeleteObject(context.Context, MediaCleanupJob) error { return nil }
 func (m *mediaMemory) Prepare(context.Context, []byte, string) (PreparedPhoto, error) {
 	if m.ctxCancel != nil {
 		m.ctxCancel()

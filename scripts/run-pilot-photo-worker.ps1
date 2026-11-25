@@ -1,7 +1,7 @@
 #requires -Version 7.2
 param(
     [Parameter(Mandatory)][ValidateSet('media','vision')][string]$Worker,
-    [Security.SecureString]$StorageToken
+    [Security.SecureString]$GatewayKey
 )
 
 $ErrorActionPreference = 'Stop'
@@ -39,10 +39,10 @@ $pub = (Get-Content -LiteralPath (Join-Path $local 'pilot-storage-publishable-ke
 if ($pub -notmatch '^sb_publishable_[A-Za-z0-9_-]+$') { throw 'Expected a publishable Storage key.' }
 $info.Environment['SUPABASE_URL'] = "https://$projectRef.supabase.co"
 if ($Worker -eq 'media') {
-    $info.FileName = (Resolve-Path (Join-Path $local 'pilot-media-worker.exe')).Path
+    $info.FileName = (Resolve-Path (Join-Path $local 'pilot-media-gateway-worker.exe')).Path
     $info.Environment['SUPABASE_PUBLISHABLE_KEY'] = $pub
     $info.Environment['MEDIA_DATABASE_URL'] = $dsn
-    $tokenVariable = 'MEDIA_STORAGE_TOKEN'
+    $keyVariable = 'MEDIA_STORAGE_GATEWAY_KEY'
 } else {
     $info.FileName = (Resolve-Path (Join-Path $local '.venv-vision-cuda/Scripts/python.exe')).Path
     foreach ($arg in @('-B','ml/vision_worker.py','--device','cuda')) { $info.ArgumentList.Add($arg) }
@@ -50,26 +50,14 @@ if ($Worker -eq 'media') {
     $info.Environment['HF_HUB_OFFLINE'] = '1'
     $info.Environment['SUPABASE_ANON_KEY'] = $pub
     $info.Environment['VISION_DATABASE_URL'] = $dsn
-    $tokenVariable = 'SUPABASE_VISION_TOKEN'
+    $keyVariable = 'VISION_STORAGE_GATEWAY_KEY'
 }
-$authFile = Join-Path $local "pilot-$Worker-auth.xml"
-if (!$StorageToken -and (Test-Path -LiteralPath $authFile)) {
-    $account = Import-Clixml -LiteralPath $authFile
-    if ($account -isnot [PSCredential]) { throw 'Expected a Windows-protected service account.' }
-    $login = @{ email = $account.UserName; password = $account.GetNetworkCredential().Password }
-    try {
-        $session = Invoke-RestMethod -Method Post -Uri "https://$projectRef.supabase.co/auth/v1/token?grant_type=password" -MaximumRedirection 0 -TimeoutSec 10 -ContentType 'application/json' -Headers @{ apikey = $pub } -Body ($login | ConvertTo-Json -Compress)
-        if (!$session.access_token) { throw 'Missing access token.' }
-        $StorageToken = ConvertTo-SecureString $session.access_token -AsPlainText -Force
-    } catch {
-        throw 'Supabase Auth did not issue a Storage token for this worker.'
-    } finally {
-        $login = $null
-        $session = $null
-    }
+$keyFile = Join-Path $local "pilot-$Worker-gateway.dpapi"
+if (!$GatewayKey -and (Test-Path -LiteralPath $keyFile)) {
+    $GatewayKey = ConvertTo-SecureString ((Get-Content -LiteralPath $keyFile -Raw).Trim())
 }
-if (!$StorageToken) { $StorageToken = Read-Host "Storage JWT for yap_feed_${Worker}_worker" -AsSecureString }
-$info.Environment[$tokenVariable] = [Net.NetworkCredential]::new('', $StorageToken).Password
+if (!$GatewayKey) { $GatewayKey = Read-Host "Storage gateway key for $Worker" -AsSecureString }
+$info.Environment[$keyVariable] = [Net.NetworkCredential]::new('', $GatewayKey).Password
 $child = [Diagnostics.Process]::Start($info)
 try {
     while (!$child.WaitForExit(500)) {}

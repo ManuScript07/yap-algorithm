@@ -112,8 +112,9 @@ func TestSupabaseLocalMedia(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	processor := application.PhotoProcessor{Repository: repo, Storage: objects, Preparer: photo.Processor{}}
-	cleaner := application.MediaCleaner{Repository: repo, Storage: objects}
+	activeStorage := localPhotoStorage(t, objects)
+	processor := application.PhotoProcessor{Repository: repo, Storage: activeStorage, Preparer: photo.Processor{}}
+	cleaner := application.MediaCleaner{Repository: repo, Storage: activeStorage}
 	c := mediaHTTP{t: t, url: os.Getenv("YAP_SUPABASE_LOCAL_URL"), anon: os.Getenv("YAP_SUPABASE_LOCAL_ANON_KEY"),
 		service: os.Getenv("YAP_SUPABASE_LOCAL_SERVICE_KEY"), client: &http.Client{Timeout: 20 * time.Second}}
 	var userIDs []string
@@ -220,12 +221,19 @@ func TestSupabaseLocalMedia(t *testing.T) {
 		cmd.Dir = ".."
 		for _, entry := range os.Environ() {
 			name := strings.SplitN(entry, "=", 2)[0]
-			if !strings.HasPrefix(name, "YAP_SUPABASE_") && name != "MEDIA_DATABASE_URL" && name != "MEDIA_STORAGE_TOKEN" && name != "SUPABASE_URL" && name != "SUPABASE_PUBLISHABLE_KEY" {
+			if !strings.HasPrefix(name, "YAP_SUPABASE_") && name != "MEDIA_DATABASE_URL" && name != "MEDIA_STORAGE_TOKEN" && name != "MEDIA_STORAGE_GATEWAY_KEY" && name != "SUPABASE_URL" && name != "SUPABASE_PUBLISHABLE_KEY" {
 				cmd.Env = append(cmd.Env, entry)
 			}
 		}
-		cmd.Env = append(cmd.Env, "MEDIA_DATABASE_URL="+os.Getenv("YAP_SUPABASE_MEDIA_DSN"), "MEDIA_STORAGE_TOKEN="+os.Getenv("YAP_SUPABASE_MEDIA_TOKEN"),
-			"SUPABASE_URL="+c.url, "SUPABASE_PUBLISHABLE_KEY="+c.anon)
+		origin := c.url
+		if key := os.Getenv("YAP_TEST_MEDIA_GATEWAY_KEY"); key != "" {
+			origin = testStorageGatewayOrigin
+			cmd.Env = append(cmd.Env, "MEDIA_STORAGE_GATEWAY_KEY="+key)
+		} else {
+			cmd.Env = append(cmd.Env, "MEDIA_STORAGE_TOKEN="+os.Getenv("YAP_SUPABASE_MEDIA_TOKEN"))
+		}
+		cmd.Env = append(cmd.Env, "MEDIA_DATABASE_URL="+os.Getenv("YAP_SUPABASE_MEDIA_DSN"),
+			"SUPABASE_URL="+origin, "SUPABASE_PUBLISHABLE_KEY="+c.anon)
 		if output, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("separate media worker: %v %s", err, output)
 		}

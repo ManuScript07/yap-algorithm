@@ -27,15 +27,35 @@ var errTokenExpiring = errors.New("renew the media Storage JWT before restarting
 
 func mediaJobDeadline(now, expiresAt time.Time) (time.Time, error) {
 	deadline := now.Add(mediaJobTimeout)
-	if !deadline.Before(expiresAt) {
+	if !expiresAt.IsZero() && !deadline.Before(expiresAt) {
 		return time.Time{}, errTokenExpiring
 	}
 	return deadline, nil
 }
 
+func configuredStorage(ctx context.Context) (application.PhotoStorage, time.Time, error) {
+	origin, publicKey := os.Getenv("SUPABASE_URL"), os.Getenv("SUPABASE_PUBLISHABLE_KEY")
+	token, gatewayKey := os.Getenv("MEDIA_STORAGE_TOKEN"), os.Getenv("MEDIA_STORAGE_GATEWAY_KEY")
+	if gatewayKey != "" {
+		if token != "" {
+			return nil, time.Time{}, errors.New("configure one media Storage credential")
+		}
+		objects, err := storage.NewLeaseMedia(origin, publicKey, gatewayKey)
+		if err != nil {
+			return nil, time.Time{}, err
+		}
+		return objects, time.Time{}, objects.Check(ctx)
+	}
+	objects, err := storage.NewMedia(origin, publicKey, token)
+	if err != nil {
+		return nil, time.Time{}, err
+	}
+	return objects, objects.TokenExpiresAt(), nil
+}
+
 func run(parent context.Context, concurrency int, once, retry, status bool) error {
-	ctx, cancel := context.WithCancel(parent)
-	defer cancel()
+	ctx, stopWorker := context.WithCancel(parent)
+	defer stopWorker()
 	if concurrency < 1 || concurrency > 2 {
 		return errors.New("media concurrency must be 1..2")
 	}
@@ -54,11 +74,11 @@ func run(parent context.Context, concurrency int, once, retry, status bool) erro
 		}
 		return err
 	}
-	objects, err := storage.NewMedia(os.Getenv("SUPABASE_URL"), os.Getenv("SUPABASE_PUBLISHABLE_KEY"), os.Getenv("MEDIA_STORAGE_TOKEN"))
+	objects, expiresAt, err := configuredStorage(ctx)
 	if err != nil {
 		return err
 	}
-	if _, err := mediaJobDeadline(time.Now(), objects.TokenExpiresAt()); err != nil {
+	if _, err := mediaJobDeadline(time.Now(), expiresAt); err != nil {
 		return err
 	}
 	if err := repo.Register(ctx, concurrency); err != nil {
@@ -75,6 +95,7 @@ func run(parent context.Context, concurrency int, once, retry, status bool) erro
 	var failed atomic.Bool
 	var heartbeatLost atomic.Bool
 	var tokenExpiring atomic.Bool
+	var storageKeyRejected atomic.Bool
 	heartbeatDone := make(chan struct{})
 	go func() {
 		defer close(heartbeatDone)
@@ -90,7 +111,7 @@ func run(parent context.Context, concurrency int, once, retry, status bool) erro
 					if ctx.Err() == nil {
 						heartbeatLost.Store(true)
 					}
-					cancel()
+					stopWorker()
 					return
 				}
 				ticks++
@@ -105,14 +126,14 @@ func run(parent context.Context, concurrency int, once, retry, status bool) erro
 			}
 		}
 	}()
-	defer func() { cancel(); <-heartbeatDone }()
+	defer func() { stopWorker(); <-heartbeatDone }()
 	for i := 0; i < concurrency; i++ {
 		workers.Add(1)
 		go func() {
 			defer workers.Done()
 			pipeline := application.Pipeline{Processors: []application.Processor{processor, cleaner}}
 			for ctx.Err() == nil {
-				deadline, err := mediaJobDeadline(time.Now(), objects.TokenExpiresAt())
+				deadline, err := mediaJobDeadline(time.Now(), expiresAt)
 				if err != nil {
 					tokenExpiring.Store(true)
 					return
@@ -120,6 +141,11 @@ func run(parent context.Context, concurrency int, once, retry, status bool) erro
 				jobCtx, cancel := context.WithDeadline(ctx, deadline)
 				worked, err := pipeline.Once(jobCtx)
 				cancel()
+				if errors.Is(err, application.ErrStorageKeyRejected) {
+					storageKeyRejected.Store(true)
+					stopWorker()
+					return
+				}
 				if err != nil && ctx.Err() == nil {
 					failed.Store(true)
 					slog.Warn("media_job_failed")
@@ -144,6 +170,9 @@ func run(parent context.Context, concurrency int, once, retry, status bool) erro
 	for {
 		select {
 		case <-done:
+			if storageKeyRejected.Load() {
+				return application.ErrStorageKeyRejected
+			}
 			if tokenExpiring.Load() {
 				return errTokenExpiring
 			}

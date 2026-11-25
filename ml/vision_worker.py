@@ -12,6 +12,7 @@ import re
 import threading
 import time
 from urllib.parse import urlsplit
+from urllib.error import HTTPError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 import uuid
 
@@ -20,9 +21,14 @@ from vision import CudaUnavailable, IMAGE_DEVICES, MAX_IMAGE_BYTES, MODELS, Visi
 
 ROLE = "yap_feed_vision_worker"
 PATH = re.compile(r"[a-z0-9-]+(?:/[a-z0-9-]+)*/image\.jpg")
+UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 
 
 class VisionTokenExpiring(ValueError):
+    pass
+
+
+class VisionStorageKeyRejected(ValueError):
     pass
 
 
@@ -58,34 +64,65 @@ class NoRedirect(HTTPRedirectHandler):
 
 
 class PreparedStorage:
-    def __init__(self, endpoint, key, token):
+    def __init__(self, endpoint, key, token, *, gateway_key=""):
         parts = urlsplit(endpoint)
         if (not parts.hostname or parts.username is not None or parts.path not in ("", "/")
                 or parts.query or parts.fragment or not (
                     parts.scheme == "https" or parts.scheme == "http" and loopback(parts.hostname)
                 )):
             raise ValueError("invalid Supabase Storage origin")
-        payload = claims(token)
-        if payload.get("role") != ROLE or type(payload.get("exp")) is not int:
-            raise ValueError("a vision-only Storage JWT with an expiry is required")
-        self.expires_at = payload["exp"]
-        self.require_valid_token()
         if not (key.startswith("sb_publishable_") or claims(key).get("role") == "anon"):
             raise ValueError("a publishable Storage key is required")
         self.endpoint = endpoint.rstrip("/")
-        self.headers = {"Authorization": "Bearer " + token, "apikey": key}
+        self.headers = {"apikey": key}
         self.client = build_opener(NoRedirect)
+        self.gateway = None
+        self.expires_at = None
+        if gateway_key:
+            if token or re.fullmatch(r"[0-9a-f]{64}", gateway_key) is None:
+                raise ValueError("configure one credential with a valid vision Storage gateway key")
+            self.gateway = self.endpoint + "/functions/v1/feed-worker-storage"
+            self.headers["X-Feed-Worker-Key"] = gateway_key
+        else:
+            payload = claims(token)
+            if payload.get("role") != ROLE or type(payload.get("exp")) is not int:
+                raise ValueError("a vision-only Storage JWT with an expiry is required")
+            self.expires_at = payload["exp"]
+            self.require_valid_token()
+            self.headers["Authorization"] = "Bearer " + token
+
+    def _open(self, request):
+        try:
+            return self.client.open(request, timeout=15 if self.gateway else 8)
+        except HTTPError as error:
+            error.close()
+            if self.gateway and error.code in (401, 403):
+                raise VisionStorageKeyRejected("vision Storage gateway key rejected") from None
+            raise
+
+    def check(self):
+        if self.gateway:
+            with self._open(Request(self.gateway + "/ready/vision", headers=self.headers)) as response:
+                if response.status != 204:
+                    raise ValueError("vision Storage gateway readiness check failed")
 
     def require_valid_token(self):
         # Leave enough time for the 45-second lease to finish.
-        if self.expires_at <= time.time() + 60:
+        if self.expires_at is not None and self.expires_at <= time.time() + 60:
             raise VisionTokenExpiring("renew the vision Storage JWT before restarting")
 
-    def read(self, path, size):
+    def read(self, path, size, job=None):
         if len(path) > 300 or PATH.fullmatch(path) is None or not 1 <= size <= MAX_IMAGE_BYTES:
             raise InvalidDerivative("invalid derivative metadata")
-        req = Request(self.endpoint + "/storage/v1/object/authenticated/feed-media/" + path, headers=self.headers)
-        with self.client.open(req, timeout=8) as response:
+        if self.gateway:
+            photo_id = job["id"]
+            lease = job["lease"]
+            if UUID.fullmatch(photo_id) is None or UUID.fullmatch(lease) is None:
+                raise ValueError("invalid vision lease")
+            req = Request(self.gateway + "/vision/" + photo_id, headers={**self.headers, "X-Feed-Lease": lease})
+        else:
+            req = Request(self.endpoint + "/storage/v1/object/authenticated/feed-media/" + path, headers=self.headers)
+        with self._open(req) as response:
             data = response.read(size + 1)
         if len(data) != size:
             raise InvalidDerivative("prepared derivative size changed")
@@ -132,7 +169,7 @@ class Worker:
         if checksum in self.cache:
             self.cache.move_to_end(checksum)
             return self.cache[checksum], True
-        image = self.storage.read(job["path"], job["bytes"])
+        image = self.storage.read(job["path"], job["bytes"], job)
         if hashlib.sha256(image).hexdigest() != checksum:
             raise InvalidDerivative("prepared derivative checksum changed")
         opts = ort.RunOptions()
@@ -172,6 +209,9 @@ class Worker:
         except (InvalidDerivative, UnidentifiedImageError):
             self.retry(job["id"], lease, True)
             return "rejected"
+        except VisionStorageKeyRejected:
+            self.retry(job["id"], lease, False)
+            raise
         except Exception:
             self.retry(job["id"], lease, False)
             return "retry"
@@ -197,7 +237,9 @@ def main():
     if space["id"] != VISION_SPACE:
         raise ValueError("vision artifact does not match the pinned space")
     storage = PreparedStorage(os.environ.get("SUPABASE_URL", ""), os.environ.get("SUPABASE_ANON_KEY", ""),
-                              os.environ.get("SUPABASE_VISION_TOKEN", ""))
+                              os.environ.get("SUPABASE_VISION_TOKEN", ""),
+                              gateway_key=os.environ.get("VISION_STORAGE_GATEWAY_KEY", ""))
+    storage.check()
     with connect(os.environ.get("VISION_DATABASE_URL", "")) as db:
         contract = db.execute("select recsys.vision_contract()").fetchone()[0]
         if contract["space"] != space["id"] or contract["dimension"] != model.dimension:
@@ -238,7 +280,7 @@ if __name__ == "__main__":
         main()
     except KeyboardInterrupt:
         pass
-    except (CudaUnavailable, VisionTokenExpiring) as error:
+    except (CudaUnavailable, VisionTokenExpiring, VisionStorageKeyRejected) as error:
         raise SystemExit(f"vision worker stopped: {error}") from None
     except Exception as error:
         # Connection errors can include hostnames, paths or SQL values.

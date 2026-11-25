@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -85,3 +86,44 @@ func TestTransportLimitsRedirectsAndImmutableUploads(t *testing.T) {
 type zeroReader struct{}
 
 func (zeroReader) Read(p []byte) (int, error) { clear(p); return len(p), nil }
+
+func TestLeaseMediaAuthorizationAndRouting(t *testing.T) {
+	const photo = "00112233-4455-4677-8899-aabbccddeeff"
+	const lease = "ffeeddcc-bbaa-4988-8776-554433221100"
+	key := strings.Repeat("a", 64)
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if r.Header.Get("Authorization") != "" || r.Header.Get("X-Feed-Worker-Key") != key ||
+			r.URL.RawQuery != "" || strings.Contains(r.URL.Path, lease) {
+			t.Error("gateway request exposed a credential or used the wrong authentication")
+		}
+		switch r.URL.Path {
+		case "/functions/v1/feed-worker-storage/ready/media":
+			w.WriteHeader(http.StatusNoContent)
+		case "/functions/v1/feed-worker-storage/source/" + photo:
+			if r.Header.Get("X-Feed-Lease") != lease {
+				t.Error("source request omitted its lease")
+			}
+			w.WriteHeader(http.StatusForbidden)
+		default:
+			t.Errorf("unexpected operation %s", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+	objects, err := NewLeaseMedia(server.URL, "sb_publishable_test", key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if err := objects.Check(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := objects.DownloadSource(ctx, application.PhotoJob{ID: photo, Lease: lease}); !errors.Is(err, application.ErrStorageKeyRejected) {
+		t.Fatal("revoked key did not signal that the worker must stop")
+	}
+	if _, err := objects.DownloadSource(ctx, application.PhotoJob{ID: "../other", Lease: lease}); err == nil || calls.Load() != 2 {
+		t.Fatal("invalid photo identifier reached the server")
+	}
+}

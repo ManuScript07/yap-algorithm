@@ -102,7 +102,7 @@ func TestSupabaseLocalVision(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	processor := application.PhotoProcessor{Repository: media, Storage: objects, Preparer: photo.Processor{}}
+	processor := application.PhotoProcessor{Repository: media, Storage: localPhotoStorage(t, objects), Preparer: photo.Processor{}}
 	image := mediaImage(t, 384, 240, false)
 	owner := localMediaJWT(t, f.author)
 	type publication struct{ post, photo, path, original string }
@@ -235,12 +235,22 @@ func TestSupabaseLocalVision(t *testing.T) {
 	for _, entry := range os.Environ() {
 		name := strings.ToUpper(strings.SplitN(entry, "=", 2)[0])
 		if !strings.HasPrefix(name, "YAP_SUPABASE_") && !strings.HasPrefix(name, "SUPABASE_") &&
-			name != "DATABASE_URL" && name != "VISION_DATABASE_URL" && name != "HF_HOME" {
+			name != "DATABASE_URL" && name != "VISION_DATABASE_URL" && name != "VISION_STORAGE_GATEWAY_KEY" && name != "HF_HOME" {
 			cmd.Env = append(cmd.Env, entry)
 		}
 	}
-	cmd.Env = append(cmd.Env, "VISION_DATABASE_URL="+dsn.String(), "SUPABASE_URL="+svc.url,
-		"SUPABASE_ANON_KEY="+svc.anon, "SUPABASE_VISION_TOKEN="+token, "HF_HOME="+cache)
+	origin := svc.url
+	if key := os.Getenv("YAP_TEST_VISION_GATEWAY_KEY"); key != "" {
+		if os.Getenv("YAP_SUPABASE_TEST_TARGET") != "stage7" {
+			t.Fatal("gateway test requires isolated Supabase")
+		}
+		origin = testStorageGatewayOrigin
+		cmd.Env = append(cmd.Env, "VISION_STORAGE_GATEWAY_KEY="+key)
+	} else {
+		cmd.Env = append(cmd.Env, "SUPABASE_VISION_TOKEN="+token)
+	}
+	cmd.Env = append(cmd.Env, "VISION_DATABASE_URL="+dsn.String(), "SUPABASE_URL="+origin,
+		"SUPABASE_ANON_KEY="+svc.anon, "HF_HOME="+cache)
 	out, err := cmd.CombinedOutput()
 	if err != nil || !strings.Contains(string(out), `"device": "`+device+`"`) ||
 		!strings.Contains(string(out), `"encoded": 1`) || !strings.Contains(string(out), `"cached": 1`) {

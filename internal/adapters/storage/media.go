@@ -21,41 +21,71 @@ type Media struct {
 	expiresAt        time.Time
 }
 
-func NewMedia(endpoint, key, token string) (*Media, error) {
+func validateStorageOrigin(endpoint string) error {
 	u, err := url.Parse(endpoint)
 	if err != nil || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Path != "" && u.Path != "/") {
-		return nil, errors.New("invalid SUPABASE_URL")
+		return errors.New("invalid SUPABASE_URL")
 	}
 	ip := net.ParseIP(u.Hostname())
 	if u.Scheme != "https" && !(u.Scheme == "http" && (u.Hostname() == "localhost" || ip != nil && ip.IsLoopback())) {
-		return nil, errors.New("remote Storage requires HTTPS")
+		return errors.New("remote Storage requires HTTPS")
 	}
-	// Refuse accidental service_role/API-secret credentials. The separate Storage
-	// token must select the limited media role; this is configuration validation,
-	// not signature verification (Supabase verifies the signed JWT on each call).
-	parts := strings.Split(token, ".")
-	if len(parts) != 3 || key == "" {
-		return nil, errors.New("a limited Storage JWT and API key are required")
-	}
+	return nil
+}
+
+func validatePublishableKey(key string) error {
 	if keyParts := strings.Split(key, "."); len(keyParts) == 3 {
 		keyClaims, err := decodeClaims(keyParts[1])
 		if err != nil || keyClaims.Role != "anon" {
-			return nil, errors.New("Storage API key must be publishable/anon")
+			return errors.New("Storage API key must be publishable/anon")
 		}
 	} else if !strings.HasPrefix(key, "sb_publishable_") {
-		return nil, errors.New("Storage API key must be publishable/anon")
+		return errors.New("Storage API key must be publishable/anon")
+	}
+	return nil
+}
+
+func storageHTTPClient(timeout time.Duration) *http.Client {
+	return &http.Client{Timeout: timeout, CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}}
+}
+
+func NewMedia(endpoint, key, token string) (*Media, error) {
+	if err := validateStorageOrigin(endpoint); err != nil {
+		return nil, err
+	}
+	if err := validatePublishableKey(key); err != nil {
+		return nil, err
+	}
+	parts := strings.Split(token, ".")
+	if len(parts) != 3 {
+		return nil, errors.New("a limited Storage JWT is required")
 	}
 	claims, err := decodeClaims(parts[1])
 	if err != nil || claims.Role != "yap_feed_media_worker" || claims.Expires <= time.Now().Unix()+60 {
 		return nil, errors.New("Storage token must be unexpired and restricted to yap_feed_media_worker")
 	}
 	return &Media{base: strings.TrimRight(endpoint, "/") + "/storage/v1", key: key, token: token, expiresAt: time.Unix(claims.Expires, 0),
-		client: &http.Client{Timeout: 20 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		}}}, nil
+		client: storageHTTPClient(20 * time.Second)}, nil
 }
 
 func (s *Media) TokenExpiresAt() time.Time { return s.expiresAt }
+
+func (s *Media) DownloadSource(ctx context.Context, job application.PhotoJob) ([]byte, error) {
+	return s.Download(ctx, job.SourcePath)
+}
+
+func (s *Media) UploadDerivatives(ctx context.Context, job application.PhotoJob, photo application.PreparedPhoto) error {
+	if err := s.Upload(ctx, job.ImagePath, photo.Image); err != nil {
+		return err
+	}
+	return s.Upload(ctx, job.ThumbnailPath, photo.Thumbnail)
+}
+
+func (s *Media) DeleteObject(ctx context.Context, job application.MediaCleanupJob) error {
+	return s.Delete(ctx, job.Bucket, job.Path)
+}
 
 func objectPath(bucket, path string) (string, error) {
 	if bucket != "feed-uploads" && bucket != "feed-media" || path == "" || len(path) > 300 {
@@ -104,7 +134,11 @@ func (s *Media) Download(ctx context.Context, path string) ([]byte, error) {
 	if response.StatusCode != 200 {
 		return nil, errors.New("Storage download rejected")
 	}
-	data, err := io.ReadAll(io.LimitReader(response.Body, application.MaxPhotoBytes+1))
+	return readPhoto(response.Body)
+}
+
+func readPhoto(body io.Reader) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(body, application.MaxPhotoBytes+1))
 	if err != nil {
 		return nil, errors.New("Storage body read failed")
 	}

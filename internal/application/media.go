@@ -9,6 +9,7 @@ import (
 const MaxPhotoBytes = 5 * 1024 * 1024
 
 var ErrInvalidPhoto = errors.New("invalid photo")
+var ErrStorageKeyRejected = errors.New("worker Storage key rejected")
 
 type PhotoJob struct {
 	ID            string `json:"id"`
@@ -42,9 +43,9 @@ type MediaRepository interface {
 }
 
 type PhotoStorage interface {
-	Download(context.Context, string) ([]byte, error)
-	Upload(context.Context, string, []byte) error
-	Delete(context.Context, string, string) error
+	DownloadSource(context.Context, PhotoJob) ([]byte, error)
+	UploadDerivatives(context.Context, PhotoJob, PreparedPhoto) error
+	DeleteObject(context.Context, MediaCleanupJob) error
 }
 
 type PhotoPreparer interface {
@@ -62,7 +63,7 @@ func (p PhotoProcessor) Once(ctx context.Context) (bool, error) {
 	if err != nil || !found {
 		return false, err
 	}
-	data, err := p.Storage.Download(ctx, job.SourcePath)
+	data, err := p.Storage.DownloadSource(ctx, job)
 	if err == nil && (len(data) != job.DeclaredBytes || len(data) > MaxPhotoBytes) {
 		err = ErrInvalidPhoto
 	}
@@ -74,10 +75,7 @@ func (p PhotoProcessor) Once(ctx context.Context) (bool, error) {
 		err = ctx.Err()
 	}
 	if err == nil {
-		err = p.Storage.Upload(ctx, job.ImagePath, photo.Image)
-	}
-	if err == nil {
-		err = p.Storage.Upload(ctx, job.ThumbnailPath, photo.Thumbnail)
+		err = p.Storage.UploadDerivatives(ctx, job, photo)
 	}
 	if err == nil {
 		_, err = p.Repository.CompletePhoto(ctx, job, photo)
@@ -87,7 +85,7 @@ func (p PhotoProcessor) Once(ctx context.Context) (bool, error) {
 		releaseErr := p.Repository.FailPhoto(releaseCtx, job, errors.Is(err, ErrInvalidPhoto))
 		cancel()
 		if releaseErr != nil {
-			return true, errors.New("photo failed and lease release failed")
+			return true, errors.Join(err, errors.New("photo lease release failed"))
 		}
 		// Invalid content is a terminal result, not a retryable worker outage.
 		if errors.Is(err, ErrInvalidPhoto) {
@@ -107,13 +105,13 @@ func (p MediaCleaner) Once(ctx context.Context) (bool, error) {
 	if err != nil || !found {
 		return false, err
 	}
-	err = p.Storage.Delete(ctx, job.Bucket, job.Path)
+	err = p.Storage.DeleteObject(ctx, job)
 	if ctx.Err() != nil {
 		return true, ctx.Err()
 	}
 	completeErr := p.Repository.CompleteCleanup(ctx, job, err == nil)
 	if completeErr != nil {
-		return true, completeErr
+		return true, errors.Join(err, completeErr)
 	}
 	return true, err
 }
