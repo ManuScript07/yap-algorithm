@@ -13,7 +13,7 @@ import re
 import threading
 import time
 from urllib.parse import urlsplit
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 import uuid
 
@@ -102,10 +102,22 @@ class PreparedStorage:
             raise
 
     def check(self):
-        if self.gateway:
-            with self._open(Request(self.gateway + "/ready/vision", headers=self.headers)) as response:
-                if response.status != 204:
-                    raise ValueError("vision Storage gateway readiness check failed")
+        if not self.gateway:
+            return
+        for delay in (0, 0.25, 1):
+            if delay:
+                time.sleep(delay)
+            try:
+                with self._open(Request(self.gateway + "/ready/vision", headers=self.headers)) as response:
+                    if response.status != 204:
+                        raise ValueError("vision Storage gateway readiness check failed")
+                return
+            except HTTPError as error:
+                if error.code < 500 or delay == 1:
+                    raise
+            except (URLError, TimeoutError):
+                if delay == 1:
+                    raise
 
     def require_valid_token(self):
         # Leave enough time for the 45-second lease to finish.

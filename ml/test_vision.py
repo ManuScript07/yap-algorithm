@@ -6,7 +6,8 @@ import time
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
+from urllib.error import HTTPError
 
 import numpy as np
 
@@ -16,6 +17,21 @@ from vision_worker import PostgresVisionQueue, PreparedStorage, VisionStorageKey
 
 
 class VisionTests(unittest.TestCase):
+    def test_gateway_retries_transient_readiness_and_stops_on_rejected_key(self):
+        storage = PreparedStorage("http://127.0.0.1:55321", "sb_publishable_test", "", gateway_key="a" * 64)
+        response = MagicMock()
+        response.__enter__.return_value.status = 204
+        transient = HTTPError("http://127.0.0.1:55321", 502, "temporary", {}, None)
+        with patch.object(storage, "_open", side_effect=[transient, response]) as probe:
+            with patch("vision_worker.time.sleep") as sleep:
+                storage.check()
+            self.assertEqual(probe.call_count, 2)
+            sleep.assert_called_once_with(0.25)
+        with patch.object(storage, "_open", side_effect=VisionStorageKeyRejected) as probe:
+            with self.assertRaises(VisionStorageKeyRejected):
+                storage.check()
+            probe.assert_called_once()
+
     @unittest.skipUnless(os.name == "nt", "Windows DLL search path")
     def test_cuda_prepares_the_process_search_path_for_packaged_cudnn(self):
         ort = Mock()

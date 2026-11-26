@@ -127,3 +127,25 @@ func TestLeaseMediaAuthorizationAndRouting(t *testing.T) {
 		t.Fatal("invalid photo identifier reached the server")
 	}
 }
+
+func TestLeaseMediaRetriesTransientReadiness(t *testing.T) {
+	var probes atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/functions/v1/feed-worker-storage/ready/media" {
+			t.Error("readiness retry tried a queue operation")
+		}
+		if probes.Add(1) == 1 {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+	objects, err := NewLeaseMedia(server.URL, "sb_publishable_test", strings.Repeat("a", 64))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := objects.Check(context.Background()); err != nil || probes.Load() != 2 {
+		t.Fatalf("expected one retry after temporary failure, got %d probes and %v", probes.Load(), err)
+	}
+}

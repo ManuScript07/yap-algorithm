@@ -36,7 +36,22 @@ func NewLeaseMedia(origin, publicKey, workerKey string) (*LeaseMedia, error) {
 }
 
 func (s *LeaseMedia) Check(ctx context.Context) error {
-	_, err := s.request(ctx, http.MethodGet, "/ready/media", "", nil, http.StatusNoContent)
+	var err error
+	for _, delay := range []time.Duration{0, 250 * time.Millisecond, time.Second} {
+		if delay > 0 {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(delay):
+			}
+		}
+		probe, cancel := context.WithTimeout(ctx, 8*time.Second)
+		_, err = s.request(probe, http.MethodGet, "/ready/media", "", nil, http.StatusNoContent)
+		cancel()
+		if err == nil || errors.Is(err, application.ErrStorageKeyRejected) {
+			return err
+		}
+	}
 	return err
 }
 
