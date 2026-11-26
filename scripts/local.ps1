@@ -32,7 +32,7 @@ switch ($Action) {
         else { docker compose up -d db; if ($LASTEXITCODE -ne 0) { throw 'Cannot start local database' } }
         $ready = $false
         for ($attempt=0;$attempt -lt 30;$attempt++) {
-            docker exec yap_algorithm_db pg_isready -U supabase_admin -d yap_algorithm *> $null
+            docker exec yap_algorithm_db pg_isready -h 127.0.0.1 -U supabase_admin -d yap_algorithm *> $null
             if ($LASTEXITCODE -eq 0) { $ready=$true;break }
             Start-Sleep -Seconds 1
         }

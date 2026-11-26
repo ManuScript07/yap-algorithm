@@ -10,7 +10,7 @@ services:
     volumes:
       - yap_algorithm_data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD", "pg_isready", "-U", "supabase_admin", "-d", "yap_algorithm"]
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "supabase_admin", "-d", "yap_algorithm"]
       interval: 3s
       timeout: 3s
       retries: 20
