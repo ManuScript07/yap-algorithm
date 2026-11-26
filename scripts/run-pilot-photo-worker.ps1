@@ -1,10 +1,12 @@
 #requires -Version 7.2
 param(
     [Parameter(Mandatory)][ValidateSet('media','vision','recommendations')][string]$Worker,
-    [Security.SecureString]$GatewayKey
+    [Security.SecureString]$GatewayKey,
+    [switch]$Unattended
 )
 
 $ErrorActionPreference = 'Stop'
+if ($Unattended -and $Worker -ne 'media') { throw 'Unattended launch is supported only for media.' }
 $root = Split-Path $PSScriptRoot -Parent
 $local = Join-Path $root '.local'
 $projectRef = 'xnvjuodcrujtpcvgjimg'
@@ -42,18 +44,78 @@ if ($Worker -eq 'media') {
     $info.Environment['YAP_VISION_PILOT'] = '1'
     $keyVariable = 'RECOMMENDATION_GATEWAY_KEY'
 }
-$keyFile = Join-Path $local "pilot-$Worker-gateway.dpapi"
-if (!$GatewayKey -and (Test-Path -LiteralPath $keyFile)) {
-    $GatewayKey = ConvertTo-SecureString ((Get-Content -LiteralPath $keyFile -Raw).Trim())
-}
-if (!$GatewayKey) { $GatewayKey = Read-Host "Gateway key for $Worker" -AsSecureString }
-$info.Environment[$keyVariable] = [Net.NetworkCredential]::new('', $GatewayKey).Password
-$child = [Diagnostics.Process]::Start($info)
+$mediaLock = $null
+$lifetime = $null
+$ownsLock = $false
 try {
-    while (!$child.WaitForExit(500)) {}
-    $code = $child.ExitCode
+    if ($Worker -eq 'media') {
+        $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+        $identity = [Text.Encoding]::UTF8.GetBytes($sid + '|' + $info.FileName.ToUpperInvariant())
+        $name = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($identity))
+        $mediaLock = [Threading.Mutex]::new($false, "Global\YapChat-Media-$name")
+        try {
+            $ownsLock = $mediaLock.WaitOne(0)
+        } catch [Threading.AbandonedMutexException] {
+            $ownsLock = $true
+        }
+        if (!$ownsLock) { exit 0 }
+        # Also cover an instance started before the launcher gained the lock.
+        $processName = [IO.Path]::GetFileNameWithoutExtension($info.FileName)
+        $active = Get-Process -Name $processName -ErrorAction SilentlyContinue |
+            Where-Object { $_.Path -eq $info.FileName }
+        if ($active) { exit 0 }
+    }
+    $keyFile = Join-Path $local "pilot-$Worker-gateway.dpapi"
+    if (!$GatewayKey -and (Test-Path -LiteralPath $keyFile)) {
+        $GatewayKey = ConvertTo-SecureString ((Get-Content -LiteralPath $keyFile -Raw).Trim())
+    }
+    if (!$GatewayKey) {
+        if ($Unattended) { throw 'Run setup under this Windows user to store the media key before enabling autostart.' }
+        $GatewayKey = Read-Host "Gateway key for $Worker" -AsSecureString
+    }
+    $info.Environment[$keyVariable] = [Net.NetworkCredential]::new('', $GatewayKey).Password
+    $info.RedirectStandardOutput = $Unattended.IsPresent
+    $info.CreateNoWindow = $Unattended.IsPresent
+    if ($Unattended) {
+        if (!('PilotMediaProcessLifetime' -as [type])) {
+            Add-Type -Path (Join-Path $PSScriptRoot 'PilotMediaProcessLifetime.cs')
+        }
+        $lifetime = [PilotMediaProcessLifetime]::new()
+    }
+    $child = [Diagnostics.Process]::Start($info)
+    $log = $null
+    try {
+        if ($Unattended) {
+            $lifetime.Attach($child)
+            $path = Join-Path $local 'pilot-gateway-media-task.out'
+            $log = [IO.StreamWriter]::new($path, $true)
+            $log.AutoFlush = $true
+            $pending = $child.StandardOutput.ReadLineAsync()
+            while ($true) {
+                if (!$pending.Wait(500)) { continue }
+                $line = $pending.GetAwaiter().GetResult()
+                if ($null -eq $line) { break }
+                if ($log.BaseStream.Length -ge 1MB) {
+                    $log.Dispose()
+                    [IO.File]::Move($path, "$path.1", $true)
+                    $log = [IO.StreamWriter]::new($path, $false)
+                    $log.AutoFlush = $true
+                }
+                $log.WriteLine($line)
+                $pending = $child.StandardOutput.ReadLineAsync()
+            }
+        }
+        while (!$child.WaitForExit(500)) {}
+        $code = $child.ExitCode
+    } finally {
+        if ($log) { $log.Dispose() }
+        if (!$child.HasExited) { $child.Kill($true); $child.WaitForExit() }
+        $child.Dispose()
+    }
+
 } finally {
-    if (!$child.HasExited) { $child.Kill($true); $child.WaitForExit() }
-    $child.Dispose()
+    if ($lifetime) { $lifetime.Dispose() }
+    if ($ownsLock) { $mediaLock.ReleaseMutex() }
+    if ($mediaLock) { $mediaLock.Dispose() }
 }
 exit $code
