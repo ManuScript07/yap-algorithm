@@ -343,36 +343,56 @@ def main():
     os.environ.update(USE_TORCH="0", HF_HUB_OFFLINE="1", HF_HUB_DISABLE_IMPLICIT_TOKEN="1",
                       TRANSFORMERS_VERBOSITY="error", OPENBLAS_NUM_THREADS=str(args.threads))
     model = MODELS["siglip2"]
-    files, space = artifacts(model, False)
-    if space["id"] != VISION_SPACE:
-        raise ValueError("vision artifact does not match the pinned space")
     storage = PreparedStorage(os.environ.get("SUPABASE_URL", ""), os.environ.get("SUPABASE_ANON_KEY", ""),
                               os.environ.get("SUPABASE_VISION_TOKEN", ""),
                               gateway_key=os.environ.get("VISION_STORAGE_GATEWAY_KEY", ""))
     gateway = bool(storage.gateway)
     retry_gateway(storage.check, gateway)
     with configured_queue(storage) as queue:
-        contract = retry_gateway(queue.contract, gateway)
-        if contract["space"] != space["id"] or contract["dimension"] != model.dimension:
-            raise ValueError("Supabase vision contract mismatch")
-        # Keep a conservative interval during a rolling upgrade of the gateway.
-        claim_interval = contract.get("claim_interval_seconds", 5) if gateway else 0
-        if type(claim_interval) is not int or gateway and not 5 <= claim_interval <= 60:
-            raise ValueError("invalid vision claim interval")
-        encoder = VisionEncoder(model, files, args.threads, device=args.device)
-        worker = Worker(queue, storage, encoder, space["id"])
-        ready = {"ready": True, "space": space["id"], "requested_device": args.device, "device": encoder.device}
-        if encoder.cuda_fallback:
-            ready["cuda_fallback"] = encoder.cuda_fallback
-        print(json.dumps(ready), flush=True)
-        retry_gateway(queue.maintenance, gateway)
-        last = time.monotonic()
-        cleaned = last
+        worker = None
+        paused = False
+        contract_poll_seconds = 30
+        next_contract_check = 0
         counts = Counter()
         processed = 0
-        idle_delay = 0.5
-        max_idle_delay = 4.0 if gateway else idle_delay
+        max_idle_delay = 4.0 if gateway else 0.5
         while True:
+            if worker is None or time.monotonic() >= next_contract_check:
+                contract = retry_gateway(queue.contract, gateway)
+                if (contract["space"] != VISION_SPACE or contract["dimension"] != model.dimension
+                        or type(contract["enabled"]) is not bool):
+                    raise ValueError("Supabase vision contract mismatch")
+                # Keep a conservative interval during a rolling upgrade of the gateway.
+                claim_interval = contract.get("claim_interval_seconds", 5) if gateway else 0
+                if type(claim_interval) is not int or gateway and not 5 <= claim_interval <= 60:
+                    raise ValueError("invalid vision claim interval")
+                if not contract["enabled"]:
+                    if not paused:
+                        print(json.dumps({"paused": True}), flush=True)
+                    worker = None
+                    paused = True
+                    if args.max_jobs is not None:
+                        return
+                    time.sleep(contract_poll_seconds)
+                    continue
+                if worker is None:
+                    files, space = artifacts(model, False)
+                    if space["id"] != VISION_SPACE:
+                        raise ValueError("vision artifact does not match the pinned space")
+                    worker = Worker(
+                        queue, storage, VisionEncoder(model, files, args.threads, device=args.device), VISION_SPACE,
+                    )
+                    ready = {"ready": True, "space": VISION_SPACE, "requested_device": args.device,
+                             "device": worker.encoder.device}
+                    if worker.encoder.cuda_fallback:
+                        ready["cuda_fallback"] = worker.encoder.cuda_fallback
+                    print(json.dumps(ready), flush=True)
+                    retry_gateway(queue.maintenance, gateway)
+                    last = cleaned = time.monotonic()
+                    idle_delay = 0.5
+                    paused = False
+                next_contract_check = time.monotonic() + contract_poll_seconds
+
             status = retry_gateway(worker.once, gateway)
             counts[status] += 1
             processed += status != "idle"

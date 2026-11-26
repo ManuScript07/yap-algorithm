@@ -77,6 +77,7 @@ func (r *RecommendationRepository) LoadProfile(ctx context.Context, job applicat
 		Revision        int64     `json:"revision"`
 		At              time.Time `json:"at"`
 		NeedsEmbeddings bool      `json:"needs_embeddings"`
+		VisionAllowed   *bool     `json:"vision_allowed"`
 		TopicPrior      *struct {
 			Version        int64    `json:"version"`
 			CatalogVersion int      `json:"catalog_version"`
@@ -100,7 +101,8 @@ func (r *RecommendationRepository) LoadProfile(ctx context.Context, job applicat
 	for _, e := range wire.Evidence {
 		input.Evidence = append(input.Evidence, ranking.Evidence{PostID: e.PostID, PostVersion: e.Version, Vector: domain.ParseVector(e.Vector), Weight: e.Weight, At: e.At})
 	}
-	if r.vision {
+	// An older server omits the field and gates the visual request itself.
+	if r.vision && (wire.VisionAllowed == nil || *wire.VisionAllowed) {
 		r.loadVision(ctx, job, &input)
 	}
 	if wire.TopicPrior != nil {

@@ -1,5 +1,6 @@
 from pathlib import Path
 import base64
+from contextlib import nullcontext
 import json
 import os
 import time
@@ -15,11 +16,44 @@ from benchmark_vision import compare_image_vectors, evaluate, fuse, photo_scores
 from vision import CPU_PROVIDER, CUDA_PROVIDER, CudaUnavailable, MODELS, VisionEncoder, open_photo, preload_cuda_libraries, project
 from vision_worker import (
     PostgresVisionQueue, PreparedStorage, VisionStorageKeyRejected, VisionTokenExpiring, Worker,
-    gateway_retry_after, retry_gateway,
+    gateway_retry_after, main, retry_gateway,
 )
 
 
 class VisionTests(unittest.TestCase):
+    def test_operator_pause_only_polls_contract_and_resumes_without_restart(self):
+        from model_artifacts import VISION_SPACE
+
+        contract = {"space": VISION_SPACE, "dimension": MODELS["siglip2"].dimension}
+        queue = Mock()
+        queue.contract.side_effect = [{**contract, "enabled": False}, {**contract, "enabled": True}]
+        storage = Mock(gateway="https://example.org")
+
+        def paused_wait(seconds):
+            self.assertEqual(seconds, 30)
+            self.assertEqual(queue.contract.call_count, 1)
+            queue.claim.assert_not_called()
+            queue.maintenance.assert_not_called()
+            encoder.assert_not_called()
+            artifacts.assert_not_called()
+
+        with (patch("sys.argv", ["vision_worker.py"]), patch.dict(os.environ),
+              patch("vision_worker.artifacts", return_value=({}, {"id": VISION_SPACE})) as artifacts,
+              patch("vision_worker.PreparedStorage", return_value=storage),
+              patch("vision_worker.configured_queue", return_value=nullcontext(queue)),
+              patch("vision_worker.VisionEncoder") as encoder,
+              patch("vision_worker.time.sleep", side_effect=paused_wait) as wait,
+              patch("builtins.print")):
+            encoder.return_value = SimpleNamespace(device="cuda", cuda_fallback=None)
+            queue.claim.side_effect = KeyboardInterrupt
+            with self.assertRaises(KeyboardInterrupt):
+                main()
+        wait.assert_called_once_with(30)
+        self.assertEqual(queue.contract.call_count, 2)
+        encoder.assert_called_once()
+        queue.maintenance.assert_called_once()
+        queue.claim.assert_called_once()
+
     def test_gateway_retries_transient_readiness_and_stops_on_rejected_key(self):
         storage = PreparedStorage("http://127.0.0.1:55321", "sb_publishable_test", "", gateway_key="a" * 64)
         response = MagicMock()
