@@ -199,7 +199,12 @@ func (s *WorkerGateway) request(ctx context.Context, method, path, lease string,
 			}
 			body, err := io.ReadAll(io.LimitReader(response.Body, limit+1))
 			if err != nil || int64(len(body)) > limit {
-				return nil, errors.New("invalid worker queue response")
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				// An interrupted control response can leave the outcome unknown.
+				// Let the caller recover the session without accepting a partial reply.
+				return nil, &GatewayUnavailable{RetryAfter: gatewayRetryAfter(response.Header.Get("Retry-After"), time.Now())}
 			}
 			return body, nil
 		}

@@ -332,7 +332,7 @@ func TestSupabaseLocalMedia(t *testing.T) {
 			t.Fatalf("recovered photo could not be published: %d", status)
 		}
 	})
-	t.Run("continuous_worker_reconnects_after_socket_loss", func(t *testing.T) {
+	t.Run("continuous_worker_recovers_after_truncated_reply_and_socket_loss", func(t *testing.T) {
 		if os.Getenv("YAP_TEST_MEDIA_GATEWAY_KEY") == "" {
 			t.Skip("local Storage gateway required")
 		}
@@ -350,7 +350,13 @@ func TestSupabaseLocalMedia(t *testing.T) {
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch r.URL.Path {
 			case "/functions/v1/feed-worker-storage/queue/media/heartbeat":
-				phase.CompareAndSwap(0, 1)
+				if phase.CompareAndSwap(0, 1) {
+					w.Header().Set("Content-Length", "32")
+					w.WriteHeader(http.StatusOK)
+					_, _ = io.WriteString(w, "tru")
+					dropped.Add(1)
+					return
+				}
 			case "/functions/v1/feed-worker-storage/queue/media/register":
 				raw, err := io.ReadAll(io.LimitReader(r.Body, 2048))
 				var request struct {
@@ -446,7 +452,7 @@ func TestSupabaseLocalMedia(t *testing.T) {
 		if err := admin.QueryRow(ctx, "select count(*) from feed.posts where id=$1", post).Scan(&count); err != nil || count != 1 {
 			t.Fatal("publication was not idempotent", err, count)
 		}
-		t.Logf("automatic recovery after socket loss took %s, both photos used one attempt", time.Since(reconnectedAt).Round(time.Millisecond))
+		t.Logf("automatic recovery after truncated reply and socket loss took %s, both photos used one attempt", time.Since(reconnectedAt).Round(time.Millisecond))
 	})
 	t.Run("real_auth_media_and_e5_through_current_feed_contract", func(t *testing.T) {
 		if os.Getenv("YAP_SUPABASE_MODEL_TEST") != "1" {

@@ -128,6 +128,43 @@ func TestLeaseMediaAuthorizationAndRouting(t *testing.T) {
 	}
 }
 
+func TestWorkerGatewayRejectsUnusableQueueResponses(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		header string
+		body   string
+	}{
+		{name: "truncated", header: "32", body: "tru"},
+		{name: "oversized", body: strings.Repeat("a", 16*1024+1)},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var calls atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				calls.Add(1)
+				if test.header != "" {
+					w.Header().Set("Content-Length", test.header)
+				}
+				w.Header().Set("Retry-After", "2")
+				_, _ = io.WriteString(w, test.body)
+			}))
+			defer server.Close()
+			gateway, err := NewWorkerGateway(server.URL, "sb_publishable_test", strings.Repeat("a", 64))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer gateway.Close()
+
+			raw, err := gateway.request(context.Background(), http.MethodPost,
+				"/queue/media/heartbeat", "", []byte("{}"), http.StatusOK)
+			var unavailable *GatewayUnavailable
+			if raw != nil || !errors.As(err, &unavailable) || unavailable.RetryAfter != 2*time.Second || calls.Load() != 1 {
+				t.Fatalf("expected a bounded temporary failure without replay, got %d bytes, %v and %d requests",
+					len(raw), err, calls.Load())
+			}
+		})
+	}
+}
+
 func TestLeaseMediaRetriesTransientReadiness(t *testing.T) {
 	var probes atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
