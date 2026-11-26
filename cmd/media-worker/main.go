@@ -67,6 +67,7 @@ func openWorkerBackend(ctx context.Context, concurrency int, controlOnly bool) (
 		}
 		repo, err := storage.OpenMediaQueue(ctx, objects)
 		if err != nil {
+			objects.Close()
 			return workerBackend{}, err
 		}
 		return workerBackend{repo: repo, objects: objects}, nil
@@ -127,8 +128,8 @@ func (b workerBackend) processor(drain bool) (application.Processor, time.Durati
 }
 
 func run(parent context.Context, concurrency int, once, retry, status bool) error {
-	ctx, stopWorker := context.WithCancel(parent)
-	defer stopWorker()
+	ctx, stopWorker := context.WithCancelCause(parent)
+	defer stopWorker(nil)
 	if concurrency < 1 || concurrency > 2 {
 		return errors.New("media concurrency must be 1..2")
 	}
@@ -162,9 +163,8 @@ func run(parent context.Context, concurrency int, once, retry, status bool) erro
 	}()
 	var workers sync.WaitGroup
 	var failed atomic.Bool
-	var heartbeatLost atomic.Bool
-	var tokenExpiring atomic.Bool
-	var storageKeyRejected atomic.Bool
+	_, gateway := repo.(*storage.MediaQueue)
+	reconnect := gateway && !once
 	heartbeatDone := make(chan struct{})
 	go func() {
 		defer close(heartbeatDone)
@@ -178,9 +178,8 @@ func run(parent context.Context, concurrency int, once, retry, status bool) erro
 			case <-timer.C:
 				if err := repo.Heartbeat(ctx); err != nil {
 					if ctx.Err() == nil {
-						heartbeatLost.Store(true)
+						stopWorker(err)
 					}
-					stopWorker()
 					return
 				}
 				ticks++
@@ -195,7 +194,7 @@ func run(parent context.Context, concurrency int, once, retry, status bool) erro
 			}
 		}
 	}()
-	defer func() { stopWorker(); <-heartbeatDone }()
+	defer func() { stopWorker(nil); <-heartbeatDone }()
 	for i := 0; i < concurrency; i++ {
 		workers.Add(1)
 		go func() {
@@ -205,15 +204,14 @@ func run(parent context.Context, concurrency int, once, retry, status bool) erro
 			for ctx.Err() == nil {
 				deadline, err := mediaJobDeadline(time.Now(), expiresAt)
 				if err != nil {
-					tokenExpiring.Store(true)
+					stopWorker(err)
 					return
 				}
 				jobCtx, cancel := context.WithDeadline(ctx, deadline)
 				worked, err := pipeline.Once(jobCtx)
 				cancel()
-				if errors.Is(err, application.ErrStorageKeyRejected) {
-					storageKeyRejected.Store(true)
-					stopWorker()
+				if shouldEndSession(err, reconnect) {
+					stopWorker(err)
 					return
 				}
 				if err != nil && ctx.Err() == nil {
@@ -243,25 +241,23 @@ func run(parent context.Context, concurrency int, once, retry, status bool) erro
 	for {
 		select {
 		case <-done:
-			if storageKeyRejected.Load() {
-				return application.ErrStorageKeyRejected
+			if parent.Err() != nil {
+				return nil
 			}
-			if tokenExpiring.Load() {
-				return errTokenExpiring
-			}
-			if heartbeatLost.Load() {
-				return errors.New("media worker registration lost")
+			if err := context.Cause(ctx); err != nil {
+				return err
 			}
 			if once && failed.Load() {
 				return errors.New("one or more media jobs failed")
 			}
-			if parent.Err() == nil && ctx.Err() != nil {
-				return ctx.Err()
-			}
 			return nil
 		case <-ticker.C:
 			if err := repo.Maintenance(ctx, false); err != nil && ctx.Err() == nil {
-				slog.Warn("media_maintenance_failed")
+				if shouldEndSession(err, reconnect) {
+					stopWorker(err)
+				} else {
+					slog.Warn("media_maintenance_failed")
+				}
 			}
 		}
 	}
@@ -276,7 +272,12 @@ func main() {
 	flag.Parse()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	if err := run(ctx, *concurrency, *once, *retry, *status); err != nil {
+	session := func(ctx context.Context) error { return run(ctx, *concurrency, *once, *retry, *status) }
+	start := session
+	if !*once && !*retry && !*status && os.Getenv("MEDIA_STORAGE_GATEWAY_KEY") != "" {
+		start = recoveringGateway(session)
+	}
+	if err := start(ctx); err != nil {
 		slog.Error("media_worker_stopped", "error", err)
 		os.Exit(1)
 	}

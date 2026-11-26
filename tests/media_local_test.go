@@ -94,6 +94,11 @@ func mediaImage(t testing.TB, width, height int, pngFormat bool) []byte {
 
 func localMediaCommand(ctx context.Context, origin, publicKey string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, "go", "run", "./cmd/media-worker", "-once")
+	configureLocalMediaCommand(cmd, origin, publicKey)
+	return cmd
+}
+
+func configureLocalMediaCommand(cmd *exec.Cmd, origin, publicKey string) {
 	cmd.Dir = ".."
 	for _, entry := range os.Environ() {
 		name := strings.ToUpper(strings.SplitN(entry, "=", 2)[0])
@@ -108,7 +113,6 @@ func localMediaCommand(ctx context.Context, origin, publicKey string) *exec.Cmd 
 			"MEDIA_DATABASE_URL="+os.Getenv("YAP_SUPABASE_MEDIA_DSN"))
 	}
 	cmd.Env = append(cmd.Env, "SUPABASE_URL="+origin, "SUPABASE_PUBLISHABLE_KEY="+publicKey)
-	return cmd
 }
 
 func TestSupabaseLocalMedia(t *testing.T) {
@@ -322,6 +326,122 @@ func TestSupabaseLocalMedia(t *testing.T) {
 		if _, status := c.rpc(ownerToken, "publish_feed_post", map[string]any{"requested_id": post, "requested_photos": []string{photoID}}); status != http.StatusOK {
 			t.Fatalf("recovered photo could not be published: %d", status)
 		}
+	})
+	t.Run("continuous_worker_reconnects_after_socket_loss", func(t *testing.T) {
+		if os.Getenv("YAP_TEST_MEDIA_GATEWAY_KEY") == "" {
+			t.Skip("local Storage gateway required")
+		}
+		binary := filepath.Join(t.TempDir(), "media-worker.exe")
+		build := exec.Command("go", "build", "-o", binary, "./cmd/media-worker")
+		build.Dir = ".."
+		if output, err := build.CombinedOutput(); err != nil {
+			t.Fatalf("build local worker: %v %s", err, output)
+		}
+		gateway, _ := url.Parse(testStorageGatewayOrigin)
+		proxy := httputil.NewSingleHostReverseProxy(gateway)
+		var phase, dropped, registrations atomic.Int32
+		var captured sync.Mutex
+		var registeredIDs []string
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/functions/v1/feed-worker-storage/queue/media/heartbeat":
+				phase.CompareAndSwap(0, 1)
+			case "/functions/v1/feed-worker-storage/queue/media/register":
+				raw, err := io.ReadAll(io.LimitReader(r.Body, 2048))
+				var request struct {
+					Worker string `json:"requested_worker"`
+				}
+				if err != nil || json.Unmarshal(raw, &request) != nil || request.Worker == "" {
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				r.Body = io.NopCloser(bytes.NewReader(raw))
+				captured.Lock()
+				registeredIDs = append(registeredIDs, request.Worker)
+				captured.Unlock()
+				registrations.Add(1)
+			}
+			if phase.Load() == 1 {
+				connection, _, err := w.(http.Hijacker).Hijack()
+				if err != nil {
+					t.Error("cannot interrupt local test socket")
+					return
+				}
+				_ = connection.Close()
+				dropped.Add(1)
+				return
+			}
+			proxy.ServeHTTP(w, r)
+		}))
+		defer server.Close()
+
+		runCtx, stop := context.WithCancel(ctx)
+		cmd := exec.CommandContext(runCtx, binary)
+		configureLocalMediaCommand(cmd, server.URL, c.anon)
+		var stdout bytes.Buffer
+		cmd.Stdout = &stdout
+		if err := cmd.Start(); err != nil {
+			stop()
+			t.Fatal("start continuous local worker:", err)
+		}
+		exited := make(chan error, 1)
+		go func() { exited <- cmd.Wait(); close(exited) }()
+		defer func() {
+			stop()
+			<-exited
+			captured.Lock()
+			defer captured.Unlock()
+			for _, id := range registeredIDs {
+				sbExec(t, admin, "delete from media.workers where id=$1", id)
+			}
+		}()
+		await := func(timeout time.Duration, condition func() bool, name string) {
+			t.Helper()
+			until := time.Now().Add(timeout)
+			for time.Now().Before(until) {
+				if condition() {
+					return
+				}
+				select {
+				case err := <-exited:
+					t.Fatalf("worker stopped before %s: %v %s", name, err, &stdout)
+				case <-time.After(100 * time.Millisecond):
+				}
+			}
+			t.Fatalf("timed out waiting for %s", name)
+		}
+		await(12*time.Second, func() bool { return dropped.Load() > 0 }, "interrupted heartbeat")
+		post := domain.UUID()
+		photos := []string{upload(post, jpegData, "image/jpeg"), upload(post, pngData, "image/png")}
+		var waiting int
+		queryErr := admin.QueryRow(ctx, `select count(*) from feed.photo_uploads where draft_id=$1
+          and state='queued' and attempts=0`, post).Scan(&waiting)
+		if queryErr != nil || waiting != 2 {
+			t.Fatal("outage unexpectedly consumed photo attempts", queryErr, waiting)
+		}
+		await(12*time.Second, func() bool { return dropped.Load() >= 3 }, "retry during outage")
+		reconnectedAt := time.Now()
+		phase.Store(2)
+		await(22*time.Second, func() bool {
+			var ready int
+			err := admin.QueryRow(ctx, `select count(*) from feed.photo_uploads where draft_id=$1
+                and state='ready' and attempts=1`, post).Scan(&ready)
+			return err == nil && ready == 2
+		}, "both photos ready after automatic reconnect")
+		if registrations.Load() < 2 {
+			t.Fatal("worker recovered without registering a new session")
+		}
+		payload := map[string]any{"requested_id": post, "requested_photos": photos}
+		for i := 0; i < 2; i++ {
+			if out, status := c.rpc(ownerToken, "publish_feed_post", payload); status != 200 || out["id"] != post {
+				t.Fatal("repeated publication failed", status)
+			}
+		}
+		var count int
+		if err := admin.QueryRow(ctx, "select count(*) from feed.posts where id=$1", post).Scan(&count); err != nil || count != 1 {
+			t.Fatal("publication was not idempotent", err, count)
+		}
+		t.Logf("automatic recovery after socket loss took %s, both photos used one attempt", time.Since(reconnectedAt).Round(time.Millisecond))
 	})
 	t.Run("real_auth_media_and_e5_through_current_feed_contract", func(t *testing.T) {
 		if os.Getenv("YAP_SUPABASE_MODEL_TEST") != "1" {

@@ -3,11 +3,13 @@ package storage
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -23,6 +25,23 @@ type WorkerGateway struct {
 }
 
 type LeaseMedia struct{ *WorkerGateway }
+
+// GatewayUnavailable describes a temporary failure without including request details.
+type GatewayUnavailable struct {
+	RetryAfter time.Duration
+}
+
+func (*GatewayUnavailable) Error() string { return "Storage gateway temporarily unavailable" }
+
+func gatewayRetryAfter(value string, now time.Time) time.Duration {
+	if seconds, err := strconv.ParseUint(value, 10, 64); err == nil {
+		return time.Duration(min(seconds, 300)) * time.Second
+	}
+	if target, err := http.ParseTime(value); err == nil {
+		return min(5*time.Minute, max(0, target.Sub(now)))
+	}
+	return 0
+}
 
 func NewWorkerGateway(origin, publicKey, workerKey string) (*WorkerGateway, error) {
 	if err := validateStorageOrigin(origin); err != nil {
@@ -101,7 +120,12 @@ func retryGatewayProbe(ctx context.Context, check func(context.Context) error) e
 		probe, cancel := context.WithTimeout(ctx, 8*time.Second)
 		err = check(probe)
 		cancel()
-		if err == nil || errors.Is(err, application.ErrStorageKeyRejected) {
+		if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+			err = &GatewayUnavailable{}
+		}
+		var unavailable *GatewayUnavailable
+		if err == nil || errors.Is(err, application.ErrStorageKeyRejected) ||
+			errors.As(err, &unavailable) && unavailable.RetryAfter > 0 {
 			return err
 		}
 	}
@@ -155,7 +179,14 @@ func (s *WorkerGateway) request(ctx context.Context, method, path, lease string,
 	}
 	response, err := s.client.Do(req)
 	if err != nil {
-		return nil, errors.New("Storage gateway request failed")
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		var verification *tls.CertificateVerificationError
+		if errors.As(err, &verification) {
+			return nil, errors.New("Storage gateway TLS certificate rejected")
+		}
+		return nil, &GatewayUnavailable{}
 	}
 	defer response.Body.Close()
 	if response.StatusCode == status && status == http.StatusOK {
@@ -177,6 +208,10 @@ func (s *WorkerGateway) request(ctx context.Context, method, path, lease string,
 	_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 4096))
 	if response.StatusCode == http.StatusUnauthorized || response.StatusCode == http.StatusForbidden {
 		return nil, application.ErrStorageKeyRejected
+	}
+	if response.StatusCode == http.StatusRequestTimeout || response.StatusCode == http.StatusTooManyRequests ||
+		response.StatusCode >= http.StatusInternalServerError && response.StatusCode <= 599 {
+		return nil, &GatewayUnavailable{RetryAfter: gatewayRetryAfter(response.Header.Get("Retry-After"), time.Now())}
 	}
 	if response.StatusCode != status {
 		return nil, errors.New("Storage gateway operation failed")

@@ -10,6 +10,11 @@ import (
 	"yap-algorithm/internal/domain"
 )
 
+var (
+	ErrMediaRegistrationLost = errors.New("media worker registration lost")
+	ErrMediaWorkerBusy       = errors.New("media worker budget is unavailable")
+)
+
 type MediaQueue struct {
 	gateway  *LeaseMedia
 	workerID string // Set during registration, before starting processors.
@@ -62,7 +67,7 @@ func (q *MediaQueue) Register(ctx context.Context, concurrency int) error {
 		return err
 	}
 	if !accepted {
-		return errors.New("media worker budget is unavailable")
+		return ErrMediaWorkerBusy
 	}
 	q.workerID = id
 	return nil
@@ -74,7 +79,7 @@ func (q *MediaQueue) Heartbeat(ctx context.Context) error {
 		return err
 	}
 	if !active {
-		return errors.New("media worker registration lost")
+		return ErrMediaRegistrationLost
 	}
 	return nil
 }
