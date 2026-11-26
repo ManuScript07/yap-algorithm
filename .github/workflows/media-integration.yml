@@ -1,0 +1,81 @@
+name: Media worker integration
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'cmd/media-worker/**'
+      - 'internal/adapters/photo/**'
+      - 'internal/adapters/postgres/media*.go'
+      - 'internal/adapters/storage/**'
+      - 'internal/application/media*.go'
+      - 'tests/media*.go'
+      - 'scripts/*supabase*.ps1'
+      - 'scripts/media-local.ps1'
+      - 'go.mod'
+      - 'go.sum'
+      - '.github/workflows/media-integration.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'cmd/media-worker/**'
+      - 'internal/adapters/photo/**'
+      - 'internal/adapters/postgres/media*.go'
+      - 'internal/adapters/storage/**'
+      - 'internal/application/media*.go'
+      - 'tests/media*.go'
+      - 'scripts/*supabase*.ps1'
+      - 'scripts/media-local.ps1'
+      - 'go.mod'
+      - 'go.sum'
+      - '.github/workflows/media-integration.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  media:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ManuScript07/Yap-chat
+          ref: 3d5bf0baf5d6ccea3d809bc66eec1bdb4a5be7d3
+          path: Yap_chat
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Start isolated local Supabase
+        working-directory: Yap_chat
+        run: |
+          npm ci --no-audit --no-fund
+          ./node_modules/.bin/supabase start \
+            --exclude 'studio,postgres-meta,edge-runtime,logflare,vector,mailpit' > /dev/null
+      - name: Check media uploads, capacity and recovery
+        shell: pwsh
+        run: |
+          $appRoot = (Resolve-Path -LiteralPath 'Yap_chat').Path
+          ./scripts/media-local.ps1 -Action setup -AppRoot $appRoot
+          ./scripts/test-supabase-local.ps1 -AppRoot $appRoot -WithMedia -TimeoutMinutes 9 `
+            -Run '^TestSupabaseLocal(Media|MediaCapacity|MediaDBOutage)$'
+      - name: Stop isolated local Supabase
+        if: always()
+        working-directory: Yap_chat
+        run: |
+          if [ -x ./node_modules/.bin/supabase ]; then
+            ./node_modules/.bin/supabase stop --no-backup > /dev/null
+          fi

@@ -21,8 +21,7 @@ if ($WithSoak) {
         if ((Get-PSDrive -Name $drive).Free -lt 4GB) { throw "Soak requires at least 4 GiB free on drive $drive." }
     }
 }
-$cli = Join-Path $AppRoot 'node_modules/.bin/supabase.cmd'
-if (!(Test-Path -LiteralPath $cli)) { throw 'Supabase CLI is missing in AppRoot.' }
+$cli = Get-LocalSupabaseCli $AppRoot
 $names = @('YAP_SUPABASE_INTEGRATION', 'YAP_SUPABASE_APP_ROOT', 'YAP_SUPABASE_LOCAL_ADMIN_DSN', 'YAP_SUPABASE_LOCAL_URL',
     'YAP_SUPABASE_LOCAL_ANON_KEY', 'YAP_SUPABASE_LOCAL_SERVICE_KEY', 'GOMODCACHE', 'GOCACHE', 'YAP_SUPABASE_MODEL_TEST', 'YAP_SUPABASE_LOAD_TEST',
     'YAP_SUPABASE_MEDIA_TEST','YAP_SUPABASE_MEDIA_DSN','YAP_SUPABASE_MEDIA_TOKEN',

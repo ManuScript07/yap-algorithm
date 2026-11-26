@@ -1,3 +1,10 @@
+function Get-LocalSupabaseCli([string]$AppRoot) {
+    $executable = if ([IO.Path]::DirectorySeparatorChar -eq '\') { 'supabase.cmd' } else { 'supabase' }
+    $cli = Join-Path $AppRoot "node_modules/.bin/$executable"
+    if (!(Test-Path -LiteralPath $cli -PathType Leaf)) { throw 'Supabase CLI is missing in AppRoot.' }
+    return $cli
+}
+
 function Get-LocalSupabaseTarget([string]$ServiceRoot, [string]$AppRoot, [bool]$Isolated) {
     if ($Isolated) {
         $lab = Join-Path $ServiceRoot '.local/stage7-supabase'

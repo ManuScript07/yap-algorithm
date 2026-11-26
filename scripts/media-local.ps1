@@ -17,7 +17,7 @@ if ($Action -eq 'setup') {
     if (!$AppRoot) { throw 'AppRoot is required.' }
     Push-Location $AppRoot
     try {
-        $settings = & (Join-Path $AppRoot 'node_modules/.bin/supabase.cmd') --workdir $target.Workdir status -o json 2>$null | ConvertFrom-Json
+        $settings = & (Get-LocalSupabaseCli $AppRoot) --workdir $target.Workdir status -o json 2>$null | ConvertFrom-Json
         if ($LASTEXITCODE -ne 0 -or $settings.API_URL -ne $target.Api -or !$settings.JWT_SECRET -or !(Test-LocalSupabaseDatabase $settings.DB_URL $target)) {
             throw 'Setup requires the running local YapChat Supabase.'
         }
