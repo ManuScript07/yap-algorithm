@@ -458,7 +458,7 @@ func TestSupabaseLocalMedia(t *testing.T) {
 		if status != 200 || out["id"] != postID {
 			t.Fatalf("text and photo publication: %d", status)
 		}
-		stop := startPreparationWorkerProcess(t, localRecommendationDSN(t), "http://127.0.0.1:8091", filepath.Join(t.TempDir(), "media-e5.log"))
+		stop := startPreparationWorkerProcess(t, localRecommendationDSN(t), "http://127.0.0.1:8091", filepath.Join(t.TempDir(), "media-e5.log"), false)
 		defer stop()
 		t.Cleanup(func() { c.rpc(ownerToken, "delete_feed_post", map[string]string{"requested_id": postID}) })
 		out, status = c.rpc(viewerToken, "set_feed_author_followed", map[string]any{

@@ -7,17 +7,22 @@ param(
     [ValidateRange(1,30)][int]$PageSize=10,
     [ValidateSet(60,500)][int]$Readers=60,
     [ValidatePattern('^[a-zA-Z0-9-]{1,48}$')][string]$Label='manual',
+    [ValidateSet('off','all')][string]$VisionRollout,
     [switch]$WithExport,
     [switch]$WithTopics,
     [switch]$WithScroll,
     [switch]$WithMixed
 )
 $ErrorActionPreference='Stop'
-$names=@('YAP_FEED_PERF_MODE','YAP_FEED_PERF_RATE','YAP_FEED_PERF_SECONDS','YAP_FEED_PERF_LABEL','YAP_FEED_PERF_PAGE_SIZE','YAP_FEED_PERF_EXPORT','YAP_FEED_PERF_TOPICS','YAP_FEED_PERF_SCROLL','YAP_FEED_PERF_MIXED','YAP_FEED_PERF_READERS')
+if ($VisionRollout -and (!$Isolated -or !$WithScroll -or $Mode -eq 'off')) {
+    throw 'Vision comparisons require isolated Supabase, scroll, and a running worker.'
+}
+$names=@('YAP_FEED_PERF_MODE','YAP_FEED_PERF_VISION','YAP_FEED_PERF_RATE','YAP_FEED_PERF_SECONDS','YAP_FEED_PERF_LABEL','YAP_FEED_PERF_PAGE_SIZE','YAP_FEED_PERF_EXPORT','YAP_FEED_PERF_TOPICS','YAP_FEED_PERF_SCROLL','YAP_FEED_PERF_MIXED','YAP_FEED_PERF_READERS')
 $previous=@{}
 foreach($name in $names){$previous[$name]=[Environment]::GetEnvironmentVariable($name,'Process')}
 try{
     $env:YAP_FEED_PERF_MODE=$Mode
+    $env:YAP_FEED_PERF_VISION=if($VisionRollout){$VisionRollout}else{$null}
     $env:YAP_FEED_PERF_RATE="$RequestsPerMinute"
     $env:YAP_FEED_PERF_SECONDS="$Seconds"
     $env:YAP_FEED_PERF_LABEL=$Label

@@ -75,7 +75,7 @@ func TestSupabaseLocalRecommendationRecovery(t *testing.T) {
 	post := f.create(t, "Заметка о прогулке по городу и архитектуре", "public")
 	dsn := localRecommendationDSN(t)
 	logs := t.TempDir()
-	stop := startPreparationWorkerProcess(t, dsn, server.URL, filepath.Join(logs, "before-crash.log"))
+	stop := startPreparationWorkerProcess(t, dsn, server.URL, filepath.Join(logs, "before-crash.log"), false)
 	awaitLocalCondition(t, p, "a durable model retry", 20*time.Second, `select exists (select 1 from recsys.index_jobs
 		where post_id=$1 and attempts>=1 and last_error='processing_failed' and done_at is null)`, post)
 	mode.Store(holdInference)
@@ -95,7 +95,7 @@ func TestSupabaseLocalRecommendationRecovery(t *testing.T) {
 	proxied.Host = proxy.listener.Addr().String()
 	mode.Store(forwardInference)
 	recoveryLog := filepath.Join(logs, "after-crash.log")
-	stop = startPreparationWorkerProcess(t, proxied.String(), server.URL, recoveryLog)
+	stop = startPreparationWorkerProcess(t, proxied.String(), server.URL, recoveryLog, false)
 	awaitLocalCondition(t, p, "replacement pool", 15*time.Second, "select ("+sessions+") between 1 and 4")
 	proxy.setDown(true)
 	second := f.create(t, "A public post written while the worker lost its database connection", "public")

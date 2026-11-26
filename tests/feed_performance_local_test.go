@@ -82,6 +82,7 @@ func TestSupabaseLocalFeedPerformance(t *testing.T) {
 	} else if value != "" && value != "60" {
 		t.Fatal("the benchmark supports 60 or 500 readers")
 	}
+	visionRollout := os.Getenv("YAP_FEED_PERF_VISION")
 	p := stage5Pool(t)
 	ctx := context.Background()
 	var existingWorkers int
@@ -108,12 +109,21 @@ func TestSupabaseLocalFeedPerformance(t *testing.T) {
 	t.Cleanup(func() {
 		sbExec(t, p, "delete from public.profiles where id=any($1::uuid[])", users)
 		sbExec(t, p, "delete from auth.users where id=any($1::uuid[])", users)
+		if visionRollout != "" {
+			// These paths only represent fixture metadata. No objects were written.
+			sbExec(t, p, "delete from media.cleanup_jobs where path like $1",
+				"vision-perf/"+users[readerCount]+"/%")
+		}
 	})
 	readers, authors := users[:readerCount], users[readerCount:]
 	withExport := os.Getenv("YAP_FEED_PERF_EXPORT") == "1"
 	withTopics := os.Getenv("YAP_FEED_PERF_TOPICS") == "1"
 	withScroll := os.Getenv("YAP_FEED_PERF_SCROLL") == "1"
 	withMixed := os.Getenv("YAP_FEED_PERF_MIXED") == "1"
+	if visionRollout != "" && (localSupabaseTarget(t).port != 55322 || !withScroll || mode == "off" ||
+		(visionRollout != "off" && visionRollout != "all")) {
+		t.Fatal("vision comparison requires isolated Supabase, scroll, and a worker")
+	}
 	if withMixed && !withScroll {
 		t.Fatal("mixed acceptance requires the current scroll RPC")
 	}
@@ -142,6 +152,10 @@ func TestSupabaseLocalFeedPerformance(t *testing.T) {
 	sbExec(t, p, "insert into public.user_locations(user_id,latitude,longitude,updated_at)select unnest($1::uuid[]),55,37,statement_timestamp()", readers)
 	sbExec(t, p, "insert into feed.author_follows(follower_id,author_id,following,version)select u,a,true,1 from unnest($1::uuid[])u cross join unnest($2::uuid[])a", readers, authors[:8])
 	_, rec := stage5Worker(t)
+	if visionRollout != "" {
+		seedFeedVisionPerformance(t, p, readers, authors, visionRollout)
+		rec = rec.WithVision()
+	}
 	client := soakHTTP{os.Getenv("YAP_SUPABASE_LOCAL_URL"), os.Getenv("YAP_SUPABASE_LOCAL_ANON_KEY"), &http.Client{Timeout: 10 * time.Second}}
 	tokens := make([]string, len(readers))
 	var fallbackMS []float64
@@ -204,10 +218,27 @@ func TestSupabaseLocalFeedPerformance(t *testing.T) {
 	if err := p.QueryRow(ctx, "select count(*)from recsys.user_states where user_id=any($1::uuid[])and prepared_at is not null and profile_complete", readers).Scan(&prepared); err != nil || prepared != readerCount {
 		t.Fatalf("warm fixtures prepared=%d err=%v", prepared, err)
 	}
-	t.Logf("warm preparation readers=%d topics=%t elapsed=%s", prepared, withTopics, time.Since(warmStarted))
+	warmElapsed := time.Since(warmStarted)
+	t.Logf("warm preparation readers=%d topics=%t elapsed=%s", prepared, withTopics, warmElapsed)
+	if visionRollout != "" {
+		var withVision int
+		if err := p.QueryRow(ctx, `select count(*) from recsys.user_states u
+            join recsys.feed_snapshots s on s.id=u.current_snapshot
+            where u.user_id=any($1::uuid[]) and s.vision_space is not null`, readers).Scan(&withVision); err != nil {
+			t.Fatal(err)
+		}
+		if visionRollout == "all" && withVision == 0 || visionRollout == "off" && withVision != 0 {
+			t.Fatalf("visual coverage under %s is %d/%d", visionRollout, withVision, readerCount)
+		}
+		t.Logf("vision rollout=%s completed visual warm snapshots=%d/%d", visionRollout, withVision, readerCount)
+	}
 	if withTopics {
+		policies := []string{"hybrid-v2-topics-v1"}
+		if visionRollout == "all" {
+			policies = append(policies, "hybrid-v2-vision-topics-v2")
+		}
 		var topicSnapshots int
-		if err := p.QueryRow(ctx, "select count(*) from recsys.user_states u join recsys.feed_snapshots s on s.id=u.current_snapshot where u.user_id=any($1::uuid[]) and s.policy_version='hybrid-v2-topics-v1'", readers).Scan(&topicSnapshots); err != nil || topicSnapshots != readerCount {
+		if err := p.QueryRow(ctx, "select count(*) from recsys.user_states u join recsys.feed_snapshots s on s.id=u.current_snapshot where u.user_id=any($1::uuid[]) and s.policy_version=any($2::text[])", readers, policies).Scan(&topicSnapshots); err != nil || topicSnapshots != readerCount {
 			t.Fatalf("topics actually used for %d/%d snapshots: %v", topicSnapshots, readerCount, err)
 		}
 	}
@@ -281,7 +312,8 @@ func TestSupabaseLocalFeedPerformance(t *testing.T) {
 			t.Cleanup(server.Close)
 			modelURL = server.URL
 		}
-		startPreparationWorker(t, modelURL, filepath.Join("..", ".local", output+"-worker.log"))
+		startPreparationWorkerProcess(t, localRecommendationDSN(t), modelURL,
+			filepath.Join("..", ".local", output+"-worker.log"), visionRollout != "")
 	}
 	names := []string{"get_for_you_feed", "get_friends_feed", "get_nearby_feed"}
 	if withScroll {
@@ -544,6 +576,19 @@ func TestSupabaseLocalFeedPerformance(t *testing.T) {
 	}
 	countDoneBackfill()
 	doneDuringLoad := done
+	var readersRefreshed, visualRefreshed int
+	if visionRollout != "" {
+		if err := p.QueryRow(ctx, `select count(*), count(*) filter(where s.vision_space is not null)
+            from recsys.user_states u join recsys.feed_snapshots s on s.id=u.current_snapshot
+            where u.user_id=any($1::uuid[]) and u.prepared_at >= $2 and u.prepared_at <= $3`,
+			readers, start, start.Add(elapsed)).Scan(&readersRefreshed, &visualRefreshed); err != nil {
+			t.Fatal(err)
+		}
+		t.Logf("refreshed during HTTP load=%d, visual=%d", readersRefreshed, visualRefreshed)
+		if readersRefreshed == 0 || visionRollout == "all" && visualRefreshed == 0 {
+			t.Error("benchmark did not exercise the background recommendation path")
+		}
+	}
 	var backfillDrain time.Duration
 	if withMixed && readerCount == 500 && mode != "off" && done < 2000 {
 		drainStart := time.Now()
@@ -557,6 +602,13 @@ func TestSupabaseLocalFeedPerformance(t *testing.T) {
 		}
 	}
 	report := map[string]any{"mode": mode, "label": label, "readers": readerCount, "cold_fallback_http_ms": summarizeFeedTiming(fallbackMS), "target_per_minute": rate, "duration_seconds": seconds, "page_size": pageSize, "elapsed_seconds": elapsed.Seconds(), "arrivals": count, "completed": len(samples), "admission_dropped": dropped, "admission_ms": summarizeFeedTiming(admission), "http_ms": aggregates, "scheduled_end_to_end_ms": endToEnd, "http_latency_budget_met": latencyBudgetMet, "achieved_completions_per_minute": float64(len(samples)) * 60 / elapsed.Seconds(), "failures": failures, "max_sampled_lock_waiters": maxLocks, "wait_monitor_samples": monitorSamples, "wait_monitor_errors": monitorErrors, "outcomes": outcomes, "max_sampled_active_connections": maxActive, "backfill_done": done, "samples": samples, "note": "96 authors; 2000 warm technical vectors + 2000 background posts; sample p99 is descriptive, not a sustained SLA"}
+	if visionRollout != "" {
+		report["vision_rollout"] = visionRollout
+		report["vision_fixture_photos"] = feedVisionFixturePhotos
+		report["warm_preparation_ms"] = warmElapsed.Milliseconds()
+		report["refreshed_readers"] = readersRefreshed
+		report["refreshed_visual_readers"] = visualRefreshed
+	}
 	report["export_enabled"], report["export_http_overlap_ms"], report["exported_facts"] = withExport, summarizeFeedTiming(captureTimes), exported
 	report["scroll_enabled"], report["mixed_enabled"] = withScroll, withMixed
 	report["backfill_done_during_load"], report["backfill_drain_seconds"] = doneDuringLoad, backfillDrain.Seconds()

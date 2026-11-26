@@ -14,10 +14,10 @@ import (
 // process and terminate it before fixture cleanup, including assertion failures.
 func startPreparationWorker(t *testing.T, modelURL, logPath string) {
 	t.Helper()
-	startPreparationWorkerProcess(t, localRecommendationDSN(t), modelURL, logPath)
+	startPreparationWorkerProcess(t, localRecommendationDSN(t), modelURL, logPath, false)
 }
 
-func startPreparationWorkerProcess(t *testing.T, dsn, modelURL, logPath string) func() {
+func startPreparationWorkerProcess(t *testing.T, dsn, modelURL, logPath string, vision bool) func() {
 	t.Helper()
 	endpoint, err := url.Parse(modelURL)
 	if err != nil || endpoint.Scheme != "http" || endpoint.Hostname() != "127.0.0.1" {
@@ -42,6 +42,9 @@ func startPreparationWorkerProcess(t *testing.T, dsn, modelURL, logPath string) 
 		worker.Env = append(worker.Env, entry)
 	}
 	worker.Env = append(worker.Env, "DATABASE_URL="+dsn, "MODEL_URL="+modelURL)
+	if vision {
+		worker.Env = append(worker.Env, "YAP_VISION_PILOT=1")
+	}
 	worker.Stdout, worker.Stderr = logFile, logFile
 	if err := worker.Start(); err != nil {
 		logFile.Close()
