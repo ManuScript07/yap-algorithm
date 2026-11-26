@@ -3,13 +3,15 @@ package postgres
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"time"
 
 	"yap-algorithm/internal/application"
+	"yap-algorithm/internal/domain"
 	"yap-algorithm/internal/ranking"
 )
 
-// WithVision opts in to the database's smaller pilot allowlist. The ordinary
+// WithVision opts in to the database's visual source. The ordinary
 // preparation path keeps working when this deployment option is absent.
 func (r *RecommendationRepository) WithVision() *RecommendationRepository {
 	copy := *r
@@ -29,10 +31,16 @@ func (r *RecommendationRepository) loadVision(ctx context.Context, job applicati
 	if r.gateway != nil {
 		args := leaseArgs(job)
 		args["requested_epoch"] = input.Epoch
+		if input.VisionMixed {
+			args["requested_payload"] = map[string]bool{"mixed": true}
+		}
 		err = r.gateway.RecommendationOperation(ctx, "vision", args, &raw)
 	} else {
-		err = r.pool.QueryRow(ctx, "select recsys.load_vision_candidates($1::uuid,$2::uuid,$3::integer)",
-			job.UserID, job.Lease, input.Epoch).Scan(&raw)
+		query := "select recsys.load_vision_candidates($1::uuid,$2::uuid,$3::integer)"
+		if input.VisionMixed {
+			query = "select recsys.load_vision_candidates($1::uuid,$2::uuid,$3::integer,true)"
+		}
+		err = r.pool.QueryRow(ctx, query, job.UserID, job.Lease, input.Epoch).Scan(&raw)
 	}
 	if err != nil || len(raw) == 0 {
 		return
@@ -44,6 +52,7 @@ func (r *RecommendationRepository) loadVision(ctx context.Context, job applicati
 			Version           int       `json:"version"`
 			Created           time.Time `json:"created_at"`
 			Similarity        float64   `json:"similarity"`
+			Vector            string    `json:"vector"`
 			Impressions       int       `json:"impressions"`
 			Likes             int       `json:"likes"`
 			Reposts           int       `json:"reposts"`
@@ -64,9 +73,13 @@ func (r *RecommendationRepository) loadVision(ctx context.Context, job applicati
 		if item.ID == "" || item.Author == "" || item.Version < 1 || item.Similarity <= 0 || item.Similarity > 1 {
 			continue
 		}
+		var vector []float64
+		if item.Vector != "" && input.VisionMixed {
+			vector, _ = domain.NormalizeVector(domain.ParseVector(item.Vector))
+		}
 		input.VisualCandidates = append(input.VisualCandidates, ranking.Candidate{
 			ID: item.ID, AuthorID: item.Author, PostVersion: item.Version, CreatedAt: item.Created,
-			Visual: item.Similarity, Sources: []string{"vision"}, Impressions: item.Impressions,
+			Visual: item.Similarity, Embedding: vector, Sources: []string{"vision"}, Impressions: item.Impressions,
 			Likes: item.Likes, Reposts: item.Reposts, AuthorImpressions: item.AuthorImpressions,
 			AuthorViewers: item.AuthorViewers, HasAuthorExposure: true, Seen: item.Seen,
 		})
@@ -87,10 +100,17 @@ func mergeVision(base, visual []ranking.Candidate) []ranking.Candidate {
 	}
 	for _, item := range visual {
 		if i, found := index[item.ID]; found {
-			// A concurrent caption edit supersedes the photo-only score.
-			if base[i].PostVersion == item.PostVersion && len(base[i].Embedding) == 0 {
-				base[i].Visual = item.Visual
-				base[i].Sources = append(base[i].Sources, "vision")
+			// A concurrent edit supersedes a visual score read for an older version.
+			existing := &base[i]
+			if existing.PostVersion != item.PostVersion {
+				continue
+			}
+			existing.Visual = max(existing.Visual, item.Visual)
+			if len(existing.Embedding) == 0 {
+				existing.Embedding = item.Embedding
+			}
+			if !slices.Contains(existing.Sources, "vision") {
+				existing.Sources = append(existing.Sources, "vision")
 			}
 			continue
 		}

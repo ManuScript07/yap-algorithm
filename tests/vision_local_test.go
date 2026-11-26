@@ -21,6 +21,7 @@ import (
 	"yap-algorithm/internal/adapters/storage"
 	"yap-algorithm/internal/application"
 	"yap-algorithm/internal/domain"
+	"yap-algorithm/internal/model"
 )
 
 func visionLocalJWT(t *testing.T) string {
@@ -55,6 +56,14 @@ func TestSupabaseLocalVision(t *testing.T) {
 		from recsys.vision_settings`).Scan(&enabled, &exposed)
 	if err != nil || enabled || exposed {
 		t.Fatalf("vision pilot should be off and restricted: %v", err)
+	}
+	var supportsMixed bool
+	if err := p.QueryRow(ctx, "select to_regprocedure('recsys.load_vision_candidates(uuid,uuid,integer,boolean)') is not null").Scan(&supportsMixed); err != nil {
+		t.Fatal(err)
+	}
+	policyVersion := "v1"
+	if supportsMixed {
+		policyVersion = "v2"
 	}
 	var count int
 	if err := p.QueryRow(ctx, "select count(*) from recsys.vision_viewers").Scan(&count); err != nil || count != 0 {
@@ -275,7 +284,7 @@ func TestSupabaseLocalVision(t *testing.T) {
 	if err := p.QueryRow(ctx, "select count(*) from recsys.vision_embeddings where photo_id=$1", private.photo).Scan(&count); err != nil || count != 0 {
 		t.Fatal("private photo was indexed")
 	}
-	_, rec := stage5Worker(t)
+	index, rec := stage5Worker(t)
 	shadow := topicPreparedPage(t, p, rec.WithVision(), f.viewer, "hybrid-v2")
 	sbExec(t, p, "select recsys.set_vision_rollout('serve',array[$1::uuid])", f.viewer)
 	var rollout []byte
@@ -316,7 +325,7 @@ func TestSupabaseLocalVision(t *testing.T) {
 		}
 	}
 	page := stage5RPC(t, f.viewer, "get_for_you_feed", map[string]int{"requested_limit": 20}, 200)
-	if page["versions"].(map[string]any)["policy"] != "hybrid-v2-vision-siglip2-v1" {
+	if page["versions"].(map[string]any)["policy"] != "hybrid-v2-vision-siglip2-"+policyVersion {
 		t.Fatal("vision snapshot was not published")
 	}
 	var present bool
@@ -361,7 +370,7 @@ func TestSupabaseLocalVision(t *testing.T) {
 		t.Fatal("rollout accepted a lease from the previous activation")
 	}
 	stage5RPC(t, f.viewer, "set_recommendation_topics", topicIntent(domain.UUID(), 1, 0, []string{"animals"}), 200)
-	topicPreparedPage(t, p, rec.WithVision(), f.viewer, "hybrid-v2-vision-topics-v1")
+	topicPreparedPage(t, p, rec.WithVision(), f.viewer, "hybrid-v2-vision-topics-"+policyVersion)
 	stage5RPC(t, f.viewer, "reset_recommendation_interests", map[string]string{"requested_id": domain.UUID()}, 200)
 	fresh := stage5RPC(t, f.viewer, "get_for_you_feed", map[string]int{"requested_limit": 20}, 200)
 	if strings.Contains(fmt.Sprint(fresh["versions"].(map[string]any)["policy"]), "vision") {
@@ -371,4 +380,84 @@ func TestSupabaseLocalVision(t *testing.T) {
 	if selection["selection"].(map[string]any)["status"] != "not_set" {
 		t.Fatal("reset retained chosen topics in the combined pilot")
 	}
+
+	t.Run("text_and_photo_change_current_feed_order", func(t *testing.T) {
+		if !supportsMixed || os.Getenv("YAP_SUPABASE_MODEL_TEST") != "1" {
+			t.Skip("requires the mixed ranking migration and -WithModel")
+		}
+		caption := "Утреннее наблюдение за птицами в лесу"
+		interest := f.create(t, caption, "public")
+		control := f.create(t, caption, "public")
+		stage5RPC(t, f.author, "edit_feed_post", map[string]any{
+			"requested_id": target.post, "expected_version": 1, "requested_text": caption,
+		}, 200)
+		sbExec(t, p, "update feed.posts set created_at=statement_timestamp()-interval '1 minute' where id=$1", target.post)
+		encoder := model.New("http://127.0.0.1:8091", sbModel)
+		indexer := application.Indexer{Repository: index, Encoder: encoder}
+		for range 20 {
+			worked, err := indexer.Once(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !worked {
+				break
+			}
+		}
+		var indexedTexts int
+		if err := p.QueryRow(ctx, `select count(*) from recsys.post_embeddings e join feed.posts p on p.id=e.post_id
+			where e.post_id=any($1::uuid[]) and e.post_version=p.version and e.model=$2`,
+			[]string{interest, control, target.post}, sbModel).Scan(&indexedTexts); err != nil || indexedTexts != 3 {
+			t.Fatalf("E5 did not index the test captions: %d %v", indexedTexts, err)
+		}
+		for _, liked := range []string{interest, seed.post} {
+			delivery := sbDelivery(t, f, f.stranger, liked)
+			sbAction(t, f, f.stranger, domain.UUID(), delivery, "like")
+		}
+
+		rank := func(mode, policy string) (int, int, bool) {
+			t.Helper()
+			sbExec(t, p, "select recsys.set_vision_rollout($1)", mode)
+			sbExec(t, p, "select private.queue_recommendation_refresh($1,revision,true) from recsys.user_states where user_id=$1", f.stranger)
+			topicPreparedPage(t, p, rec.WithVision(), f.stranger, policy)
+			feed := stage5RPC(t, f.stranger, "get_for_you_feed_v2", map[string]any{
+				"requested_session": domain.UUID(), "requested_limit": 20,
+			}, 200)
+			var targetAt, controlAt = -1, -1
+			visualReason := false
+			for position, item := range feed["items"].([]any) {
+				entry := item.(map[string]any)
+				switch entry["post"].(map[string]any)["id"] {
+				case target.post:
+					if targetAt >= 0 {
+						t.Fatal("a post from two candidate sources appeared twice")
+					}
+					targetAt = position
+					for _, reason := range entry["reasons"].([]any) {
+						visualReason = visualReason || reason == "similar_photos"
+					}
+				case control:
+					controlAt = position
+				case private.post:
+					t.Fatal("a friends-only post appeared for an unrelated viewer")
+				}
+			}
+			if targetAt < 0 || controlAt < 0 {
+				t.Fatal("the comparison posts are missing from the response")
+			}
+			return targetAt, controlAt, visualReason
+		}
+
+		offTarget, offControl, offPhoto := rank("off", "hybrid-v2")
+		onTarget, onControl, onPhoto := rank("all", "hybrid-v2-vision-siglip2-v2")
+		if offTarget <= offControl || onTarget >= onControl || offPhoto || !onPhoto {
+			t.Fatalf("photo did not change mixed-post order: off=%d/%d on=%d/%d", offTarget, offControl, onTarget, onControl)
+		}
+		var textScore float64
+		if err := p.QueryRow(ctx, `select i.features[1] from recsys.user_states u
+			join recsys.feed_snapshot_items i on i.snapshot_id=u.current_snapshot
+			where u.user_id=$1 and i.post_id=$2 and 'vision'=any(i.sources)`, f.stranger, target.post).Scan(&textScore); err != nil || textScore <= 0 {
+			t.Fatalf("mixed post lost its positive E5 score: %f %v", textScore, err)
+		}
+		t.Logf("text-only order target/control %d/%d; with visual relevance %d/%d", offTarget, offControl, onTarget, onControl)
+	})
 }

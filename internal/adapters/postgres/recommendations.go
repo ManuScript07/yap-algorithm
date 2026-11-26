@@ -78,6 +78,7 @@ func (r *RecommendationRepository) LoadProfile(ctx context.Context, job applicat
 		At              time.Time `json:"at"`
 		NeedsEmbeddings bool      `json:"needs_embeddings"`
 		VisionAllowed   *bool     `json:"vision_allowed"`
+		VisionMixed     bool      `json:"vision_mixed"`
 		TopicPrior      *struct {
 			Version        int64    `json:"version"`
 			CatalogVersion int      `json:"catalog_version"`
@@ -97,7 +98,7 @@ func (r *RecommendationRepository) LoadProfile(ctx context.Context, job applicat
 	if wire.Epoch < 1 || wire.Revision < 1 || wire.At.IsZero() {
 		return application.ProfileInput{}, errors.New("invalid profile input")
 	}
-	input := application.ProfileInput{Epoch: wire.Epoch, Revision: wire.Revision, At: wire.At, NeedsEmbeddings: wire.NeedsEmbeddings}
+	input := application.ProfileInput{Epoch: wire.Epoch, Revision: wire.Revision, At: wire.At, NeedsEmbeddings: wire.NeedsEmbeddings, VisionMixed: wire.VisionMixed}
 	for _, e := range wire.Evidence {
 		input.Evidence = append(input.Evidence, ranking.Evidence{PostID: e.PostID, PostVersion: e.Version, Vector: domain.ParseVector(e.Vector), Weight: e.Weight, At: e.At})
 	}
@@ -212,6 +213,9 @@ func (r *RecommendationRepository) Publish(ctx context.Context, job application.
 		"feature_version": result.FeatureVersion, "policy_version": result.PolicyVersion, "embedding_space": r.model, "profile": profiles, "items": items, "evidence": evidence}
 	if vision {
 		payload["vision_fence"] = result.Input.VisualSources
+		if result.Input.VisionMixed {
+			payload["vision_mixed"] = true
+		}
 	}
 	topics := result.Input.Topics.Confidence > 0
 	if topics {

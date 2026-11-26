@@ -12,6 +12,7 @@ const Version = "hybrid-v1"
 const (
 	semanticFeature = 0
 	semanticWeight  = 0.46
+	visualWeight    = 0.16
 )
 
 // Feature order is a versioned contract with the model service and training export.
@@ -67,8 +68,8 @@ func Score(candidates []Candidate, interests []Interest, now time.Time) {
 		f := c.Features
 		c.Score = semanticWeight*f[semanticFeature] + 0.13*f[1] + 0.10*f[2] + 0.16*f[3] + 0.10*f[5] + 0.05*f[6] - 0.50*f[4] - 0.18*f[7]
 		c.Reasons = []string{}
-		if len(c.Embedding) == 0 && c.Visual > 0 && c.Visual <= 1 {
-			c.Score += 0.16 * c.Visual
+		if boost := visualContribution(c.Visual, f[semanticFeature]); boost > 0 {
+			c.Score += boost
 			c.Reasons = append(c.Reasons, "similar_photos")
 		}
 		if f[semanticFeature] > .2 {
@@ -84,6 +85,16 @@ func Score(candidates []Candidate, interests []Interest, now time.Time) {
 			c.Reasons = append(c.Reasons, "discover_post")
 		}
 	}
+}
+
+// Visual relevance can fill part of the semantic budget. An irrelevant
+// caption leaves the visual score intact, while a strong E5 score leaves less
+// room for a second signal. The original photo-only weight is the maximum gain.
+func visualContribution(visual, semantic float64) float64 {
+	if !(visual > 0 && visual <= 1) {
+		return 0
+	}
+	return visualWeight * visual * max(0, 1-semantic)
 }
 
 func semanticSimilarity(candidate, interest []float64) float64 {

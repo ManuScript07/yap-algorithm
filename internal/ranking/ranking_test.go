@@ -1,6 +1,8 @@
 package ranking
 
 import (
+	"math"
+	"slices"
 	"testing"
 	"time"
 	"yap-algorithm/internal/domain"
@@ -43,5 +45,34 @@ func TestDiversityAndNoDuplicates(t *testing.T) {
 			t.Fatal("duplicate")
 		}
 		seen[c.ID] = true
+	}
+}
+
+func TestVisualRelevanceSharesSemanticBudget(t *testing.T) {
+	now := time.Now()
+	candidates := []Candidate{
+		{CreatedAt: now, Embedding: vec(1)},
+		{CreatedAt: now, Embedding: vec(1), Visual: 1},
+		{CreatedAt: now, Visual: 1},
+		{CreatedAt: now, Embedding: vec(0)},
+		{CreatedAt: now, Embedding: vec(0), Visual: 1},
+		{CreatedAt: now, Embedding: vec(1), Visual: math.NaN()},
+	}
+	interest := Interest{Vector: vec(0), Weight: 2, UpdatedAt: now}
+	Score(candidates, []Interest{interest}, now)
+	if candidates[1].Score <= candidates[0].Score || candidates[1].Score != candidates[2].Score {
+		t.Fatal("adding weak text must preserve the available visual relevance")
+	}
+	if candidates[0].Score != candidates[5].Score {
+		t.Fatal("an invalid visual score changed the original rank")
+	}
+	if candidates[4].Score <= candidates[3].Score || !slices.Contains(candidates[4].Reasons, "similar_interests") ||
+		!slices.Contains(candidates[4].Reasons, "similar_photos") {
+		t.Fatal("a moderately relevant caption and photo should both contribute")
+	}
+
+	ApplyTopicPrior(candidates, [][]float64{vec(0)}, 1)
+	if candidates[4].Score != candidates[3].Score {
+		t.Fatal("a fully used semantic budget must not stack an additional visual contribution")
 	}
 }

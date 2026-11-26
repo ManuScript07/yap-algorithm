@@ -64,7 +64,9 @@ func ApplyTopicPrior(candidates []Candidate, vectors [][]float64, confidence flo
 		if best <= candidate.Features[semanticFeature] {
 			continue
 		}
-		candidate.Score += semanticWeight * (best - candidate.Features[semanticFeature])
+		previous := candidate.Features[semanticFeature]
+		candidate.Score += semanticWeight*(best-previous) +
+			visualContribution(candidate.Visual, best) - visualContribution(candidate.Visual, previous)
 		candidate.Features[semanticFeature] = best
 		candidate.Reasons = append(candidate.Reasons, "chosen_topic")
 	}

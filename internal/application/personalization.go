@@ -32,6 +32,7 @@ type ProfileInput struct {
 	At               time.Time
 	Evidence         []ranking.Evidence
 	NeedsEmbeddings  bool
+	VisionMixed      bool
 	VisualCandidates []ranking.Candidate
 	VisualEvidence   []ranking.Evidence
 	VisualSources    []VisualSource
