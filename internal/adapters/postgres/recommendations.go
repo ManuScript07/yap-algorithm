@@ -8,6 +8,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"yap-algorithm/internal/adapters/storage"
 	"yap-algorithm/internal/application"
 	"yap-algorithm/internal/domain"
 	"yap-algorithm/internal/ranking"
@@ -18,6 +19,7 @@ type RecommendationRepository struct {
 	model    string
 	priority *int
 	vision   bool
+	gateway  *storage.WorkerGateway
 }
 
 // Recommendations shares the restricted pool with indexing. It never creates
@@ -25,9 +27,11 @@ type RecommendationRepository struct {
 func (r *IndexRepository) Recommendations(ctx context.Context) (*RecommendationRepository, error) {
 	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
-	var raw []byte
-	if err := r.pool.QueryRow(ctx, "select recsys.personalization_contract()").Scan(&raw); err != nil {
-		return nil, errors.New("Supabase personalization migration is missing or inaccessible")
+	raw := r.gatewayPersonalization
+	if r.gateway == nil {
+		if err := r.pool.QueryRow(ctx, "select recsys.personalization_contract()").Scan(&raw); err != nil {
+			return nil, errors.New("Supabase personalization migration is missing or inaccessible")
+		}
 	}
 	var contract struct {
 		Version  int    `json:"version"`
@@ -38,10 +42,13 @@ func (r *IndexRepository) Recommendations(ctx context.Context) (*RecommendationR
 	if err := json.Unmarshal(raw, &contract); err != nil || contract.Version != 2 || contract.Features != application.FeatureVersion || contract.Policy != application.PolicyVersion || contract.Space != r.model {
 		return nil, errors.New("personalization contract mismatch")
 	}
-	return &RecommendationRepository{pool: r.pool, model: r.model}, nil
+	return &RecommendationRepository{pool: r.pool, gateway: r.gateway, model: r.model}, nil
 }
 
 func (r *RecommendationRepository) ClaimRefresh(ctx context.Context) (application.RefreshJob, bool, error) {
+	if r.gateway != nil {
+		return application.RefreshJob{}, false, errors.New("the gateway requires a combined job claim")
+	}
 	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 	var job application.RefreshJob
@@ -55,8 +62,14 @@ func (r *RecommendationRepository) ClaimRefresh(ctx context.Context) (applicatio
 func (r *RecommendationRepository) LoadProfile(ctx context.Context, job application.RefreshJob) (application.ProfileInput, error) {
 	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
-	var raw []byte
-	if err := r.pool.QueryRow(ctx, "select recsys.load_refresh_profile($1::uuid,$2::uuid,$3::text)", job.UserID, job.Lease, r.model).Scan(&raw); err != nil {
+	var raw json.RawMessage
+	var err error
+	if r.gateway != nil {
+		err = r.gateway.RecommendationOperation(ctx, "profile", leaseArgs(job), &raw)
+	} else {
+		err = r.pool.QueryRow(ctx, "select recsys.load_refresh_profile($1::uuid,$2::uuid,$3::text)", job.UserID, job.Lease, r.model).Scan(&raw)
+	}
+	if err != nil {
 		return application.ProfileInput{}, err
 	}
 	var wire struct {
@@ -129,8 +142,15 @@ func (r *RecommendationRepository) LoadCandidates(ctx context.Context, job appli
 	if err != nil {
 		return nil, err
 	}
-	var raw []byte
-	if err := r.pool.QueryRow(ctx, "select recsys.load_refresh_candidates($1::uuid,$2::uuid,$3::integer,$4::text,$5::text::jsonb)", job.UserID, job.Lease, input.Epoch, r.model, string(encoded)).Scan(&raw); err != nil {
+	var raw json.RawMessage
+	if r.gateway != nil {
+		args := leaseArgs(job)
+		args["requested_epoch"], args["requested_payload"] = input.Epoch, json.RawMessage(encoded)
+		err = r.gateway.RecommendationOperation(ctx, "candidates", args, &raw)
+	} else {
+		err = r.pool.QueryRow(ctx, "select recsys.load_refresh_candidates($1::uuid,$2::uuid,$3::integer,$4::text,$5::text::jsonb)", job.UserID, job.Lease, input.Epoch, r.model, string(encoded)).Scan(&raw)
+	}
+	if err != nil {
 		return nil, err
 	}
 	var wire []struct {
@@ -204,6 +224,12 @@ func (r *RecommendationRepository) Publish(ctx context.Context, job application.
 	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 	var accepted bool
+	if r.gateway != nil {
+		args := leaseArgs(job)
+		args["requested_payload"] = json.RawMessage(body)
+		err = r.gateway.RecommendationOperation(ctx, "publish", args, &accepted)
+		return accepted, err
+	}
 	query := "select recsys.publish_recommendations($1::uuid,$2::uuid,$3::text::jsonb)"
 	if vision {
 		query = "select recsys.publish_vision_recommendations($1::uuid,$2::uuid,$3::text::jsonb)"
@@ -218,6 +244,9 @@ func (r *RecommendationRepository) Publish(ctx context.Context, job application.
 }
 
 func (r *RecommendationRepository) RetryRefresh(ctx context.Context, job application.RefreshJob) error {
+	if r.gateway != nil {
+		return r.gateway.RecommendationOperation(ctx, "retry-refresh", leaseArgs(job), nil)
+	}
 	_, err := r.pool.Exec(ctx, "select recsys.retry_refresh_job($1::uuid,$2::uuid)", job.UserID, job.Lease)
 	return err
 }
@@ -229,7 +258,13 @@ func (r *RecommendationRepository) CleanupRecommendations(ctx context.Context) e
 	// rate; one tiny batch per minute would grow an unbounded expired backlog.
 	for batch := 0; batch < 256; batch++ {
 		var removed int
-		if err := r.pool.QueryRow(ctx, "select recsys.cleanup_recommendations()").Scan(&removed); err != nil {
+		var err error
+		if r.gateway != nil {
+			err = r.gateway.RecommendationOperation(ctx, "cleanup-recommendations", nil, &removed)
+		} else {
+			err = r.pool.QueryRow(ctx, "select recsys.cleanup_recommendations()").Scan(&removed)
+		}
+		if err != nil {
 			return err
 		}
 		if removed == 0 {
@@ -242,6 +277,9 @@ func (r *RecommendationRepository) CleanupRecommendations(ctx context.Context) e
 var _ application.RecommendationRepository = (*RecommendationRepository)(nil)
 
 func (r *RecommendationRepository) RetryFailed(ctx context.Context) (int, error) {
+	if r.gateway != nil {
+		return 0, errors.New("retrying exhausted jobs requires the operator database path")
+	}
 	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 	var recovered int
@@ -263,6 +301,11 @@ func (r *RecommendationRepository) Lane(priority int) *RecommendationRepository 
 func (r *RecommendationRepository) Diagnostics(ctx context.Context) (json.RawMessage, error) {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
+	if r.gateway != nil {
+		var snapshot json.RawMessage
+		err := r.gateway.RecommendationOperation(ctx, "diagnostics", nil, &snapshot)
+		return snapshot, err
+	}
 	var raw []byte
 	if err := r.pool.QueryRow(ctx, "select recsys.preparation_queue_snapshot()").Scan(&raw); err != nil {
 		return nil, err
@@ -281,4 +324,8 @@ func (r *RecommendationRepository) Diagnostics(ctx context.Context) (json.RawMes
 		"empty_acquire_count": stats.EmptyAcquireCount(), "empty_acquire_wait_seconds": stats.EmptyAcquireWaitTime().Seconds(),
 	}
 	return json.Marshal(snapshot)
+}
+
+func leaseArgs(job application.RefreshJob) map[string]any {
+	return map[string]any{"requested_viewer": job.UserID, "requested_lease": job.Lease}
 }

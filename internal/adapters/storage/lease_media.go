@@ -3,6 +3,7 @@ package storage
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -16,12 +17,14 @@ import (
 var gatewayKeyPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
 var leaseIDPattern = regexp.MustCompile(`^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$`)
 
-type LeaseMedia struct {
+type WorkerGateway struct {
 	base, publicKey, workerKey string
 	client                     *http.Client
 }
 
-func NewLeaseMedia(origin, publicKey, workerKey string) (*LeaseMedia, error) {
+type LeaseMedia struct{ *WorkerGateway }
+
+func NewWorkerGateway(origin, publicKey, workerKey string) (*WorkerGateway, error) {
 	if err := validateStorageOrigin(origin); err != nil {
 		return nil, err
 	}
@@ -29,13 +32,63 @@ func NewLeaseMedia(origin, publicKey, workerKey string) (*LeaseMedia, error) {
 		return nil, err
 	}
 	if !gatewayKeyPattern.MatchString(workerKey) {
-		return nil, errors.New("invalid media Storage gateway key")
+		return nil, errors.New("invalid worker gateway key")
 	}
-	return &LeaseMedia{base: strings.TrimRight(origin, "/") + "/functions/v1/feed-worker-storage",
+	return &WorkerGateway{base: strings.TrimRight(origin, "/") + "/functions/v1/feed-worker-storage",
 		publicKey: publicKey, workerKey: workerKey, client: storageHTTPClient(15 * time.Second)}, nil
 }
 
+func NewLeaseMedia(origin, publicKey, workerKey string) (*LeaseMedia, error) {
+	client, err := NewWorkerGateway(origin, publicKey, workerKey)
+	if err != nil {
+		return nil, err
+	}
+	return &LeaseMedia{client}, nil
+}
+
+func (s *WorkerGateway) Close() { s.client.CloseIdleConnections() }
+
+func (s *WorkerGateway) RecommendationOperation(ctx context.Context, operation string, args map[string]any, result any) error {
+	if !gatewayOperationPattern.MatchString(operation) {
+		return errors.New("invalid recommendation operation")
+	}
+	body := []byte("{}")
+	if args != nil {
+		var err error
+		body, err = json.Marshal(args)
+		if err != nil {
+			return err
+		}
+	}
+	if len(body) > 512*1024 {
+		return errors.New("recommendation request exceeds the gateway limit")
+	}
+	raw, err := s.request(ctx, http.MethodPost, "/queue/recommendations/"+operation, "", body, http.StatusOK)
+	if err != nil {
+		return err
+	}
+	if result != nil && json.Unmarshal(raw, result) != nil {
+		return errors.New("invalid recommendation response")
+	}
+	return nil
+}
+
+var gatewayOperationPattern = regexp.MustCompile(`^[a-z-]+$`)
+
 func (s *LeaseMedia) Check(ctx context.Context) error {
+	return retryGatewayProbe(ctx, func(probe context.Context) error {
+		_, err := s.request(probe, http.MethodGet, "/ready/media", "", nil, http.StatusNoContent)
+		return err
+	})
+}
+
+func (s *WorkerGateway) RecommendationContract(ctx context.Context, result any) error {
+	return retryGatewayProbe(ctx, func(probe context.Context) error {
+		return s.RecommendationOperation(probe, "contract", nil, result)
+	})
+}
+
+func retryGatewayProbe(ctx context.Context, check func(context.Context) error) error {
 	var err error
 	for _, delay := range []time.Duration{0, 250 * time.Millisecond, time.Second} {
 		if delay > 0 {
@@ -46,7 +99,7 @@ func (s *LeaseMedia) Check(ctx context.Context) error {
 			}
 		}
 		probe, cancel := context.WithTimeout(ctx, 8*time.Second)
-		_, err = s.request(probe, http.MethodGet, "/ready/media", "", nil, http.StatusNoContent)
+		err = check(probe)
 		cancel()
 		if err == nil || errors.Is(err, application.ErrStorageKeyRejected) {
 			return err
@@ -85,7 +138,7 @@ func (s *LeaseMedia) photoRequest(ctx context.Context, method, operation string,
 	return s.request(ctx, method, operation+"/"+job.ID, job.Lease, data, status)
 }
 
-func (s *LeaseMedia) request(ctx context.Context, method, path, lease string, data []byte, status int) ([]byte, error) {
+func (s *WorkerGateway) request(ctx context.Context, method, path, lease string, data []byte, status int) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, method, s.base+path, bytes.NewReader(data))
 	if err != nil {
 		return nil, errors.New("cannot create Storage gateway request")
@@ -107,10 +160,15 @@ func (s *LeaseMedia) request(ctx context.Context, method, path, lease string, da
 	defer response.Body.Close()
 	if response.StatusCode == status && status == http.StatusOK {
 		if method == http.MethodPost {
-			const limit = 16 * 1024
+			var limit int64 = 16 * 1024
+			if path == "/queue/recommendations/candidates" {
+				limit = 16 * 1024 * 1024
+			} else if strings.HasPrefix(path, "/queue/recommendations/") {
+				limit = 1024 * 1024
+			}
 			body, err := io.ReadAll(io.LimitReader(response.Body, limit+1))
-			if err != nil || len(body) > limit {
-				return nil, errors.New("invalid media queue response")
+			if err != nil || int64(len(body)) > limit {
+				return nil, errors.New("invalid worker queue response")
 			}
 			return body, nil
 		}

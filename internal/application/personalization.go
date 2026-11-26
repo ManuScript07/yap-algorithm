@@ -63,6 +63,10 @@ func (p Personalizer) Once(ctx context.Context) (bool, error) {
 	if err != nil || !found {
 		return false, err
 	}
+	return true, p.Process(ctx, job)
+}
+
+func (p Personalizer) Process(ctx context.Context, job RefreshJob) error {
 	input, err := p.Repository.LoadProfile(ctx, job)
 	if err == nil {
 		profile := ranking.BuildProfile(input.Evidence, input.At)
@@ -87,8 +91,8 @@ func (p Personalizer) Once(ctx context.Context) (bool, error) {
 		retryErr := p.Repository.RetryRefresh(retryCtx, job)
 		cancel()
 		if retryErr != nil {
-			return true, fmt.Errorf("personalize: %w; release: %w", err, retryErr)
+			return fmt.Errorf("personalize: %w; release: %w", err, retryErr)
 		}
 	}
-	return true, err
+	return err
 }

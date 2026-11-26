@@ -273,13 +273,35 @@ func TestSupabaseLocalVision(t *testing.T) {
 		t.Fatalf("repeating the rollout should leave the active build alone: %v", err)
 	}
 	ranker := application.Personalizer{Repository: rec.WithVision()}
-	for pass := 0; pass < 30; pass++ {
-		worked, err := ranker.Once(ctx)
-		if err != nil {
-			t.Fatal(err)
+	if gatewayKey := os.Getenv("YAP_TEST_RECOMMENDATION_GATEWAY_KEY"); gatewayKey != "" {
+		if os.Getenv("YAP_SUPABASE_TEST_TARGET") != "stage7" {
+			t.Fatal("the recommendation gateway test requires isolated Supabase")
 		}
-		if !worked {
-			break
+		rankCtx, stopRanker := context.WithTimeout(ctx, 30*time.Second)
+		defer stopRanker()
+		command := exec.CommandContext(rankCtx, "go", "run", "./cmd/worker", "-once", "-concurrency", "1")
+		command.Dir = ".."
+		for _, entry := range os.Environ() {
+			name := strings.ToUpper(strings.SplitN(entry, "=", 2)[0])
+			if !strings.HasPrefix(name, "YAP_SUPABASE_") && !strings.HasPrefix(name, "SUPABASE_") &&
+				name != "DATABASE_URL" && name != "RECOMMENDATION_GATEWAY_KEY" && name != "YAP_VISION_PILOT" {
+				command.Env = append(command.Env, entry)
+			}
+		}
+		command.Env = append(command.Env, "SUPABASE_URL="+testStorageGatewayOrigin,
+			"SUPABASE_PUBLISHABLE_KEY="+svc.anon, "RECOMMENDATION_GATEWAY_KEY="+gatewayKey, "YAP_VISION_PILOT=1")
+		if output, err := command.CombinedOutput(); err != nil {
+			t.Fatalf("HTTPS recommendation worker: %v %s", err, output)
+		}
+	} else {
+		for pass := 0; pass < 30; pass++ {
+			worked, err := ranker.Once(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !worked {
+				break
+			}
 		}
 	}
 	page := stage5RPC(t, f.viewer, "get_for_you_feed", map[string]int{"requested_limit": 20}, 200)
@@ -296,6 +318,13 @@ func TestSupabaseLocalVision(t *testing.T) {
 	items, _ := json.Marshal(page["items"])
 	if !strings.Contains(string(items), target.post) || strings.Contains(string(items), private.post) {
 		t.Fatal("Supabase RPC did not return the expected authorized visual candidate")
+	}
+	scroll := stage5RPC(t, f.viewer, "get_for_you_feed_v2", map[string]any{
+		"requested_session": domain.UUID(), "requested_limit": 20,
+	}, 200)
+	scrollItems, _ := json.Marshal(scroll["items"])
+	if !strings.Contains(string(scrollItems), target.post) || strings.Contains(string(scrollItems), private.post) {
+		t.Fatal("current feed RPC did not return the authorized visual candidate")
 	}
 	t.Logf("photo publication to vector=%s, publication to observed pool=%s", indexed.Sub(photoPublished), time.Since(photoPublished))
 	// Disabling the pilot while a vision build is leased must prevent it

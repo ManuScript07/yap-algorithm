@@ -22,6 +22,9 @@ type scrollItem struct {
 		ID            string `json:"id"`
 		ActionVersion int64  `json:"action_version"`
 		Liked         bool   `json:"liked"`
+		Original      *struct {
+			ID string `json:"id"`
+		} `json:"original"`
 	} `json:"post"`
 }
 
@@ -245,8 +248,9 @@ func TestSupabaseLocalFeedScroll(t *testing.T) {
 		}, 200)
 		session := domain.UUID()
 		first := readScroll(t, f.viewer, session, "", 5)
-		if len(first.Items) != 2 || first.Items[0].Post.ID != quote {
-			t.Fatal("expected visible original and quote in the archive")
+		if len(first.Items) != 2 || first.Items[0].Post.ID != quote || first.Items[1].Post.ID != original ||
+			first.Items[0].Post.Original == nil || first.Items[0].Post.Original.ID != original {
+			t.Fatal("expected the visible quote and its original in the archive")
 		}
 		receipt := first.Items[0].Receipt
 		sbExec(t, p, "update recsys.deliveries set delivered_at=statement_timestamp()-interval '3 seconds' where id=$1", receipt)
@@ -265,8 +269,14 @@ func TestSupabaseLocalFeedScroll(t *testing.T) {
 		sbExec(t, p, "delete from public.friendships where user_one_id=least($1::uuid,$2::uuid) and user_two_id=greatest($1::uuid,$2::uuid)",
 			f.viewer, f.author)
 		again := readScroll(t, f.viewer, session, "", 5)
-		if len(again.Items) != 0 || len(readScroll(t, f.viewer, session, first.Next, 5).Items) != 0 {
-			t.Fatal("a cached or repeated page exposed the private original")
+		if len(again.Items) != 1 || again.Items[0].Post.ID != quote || again.Items[0].Post.Original != nil {
+			t.Fatal("expected the cached public quote with an unavailable original")
+		}
+		repeated := readScroll(t, f.viewer, session, first.Next, 5)
+		for _, item := range repeated.Items {
+			if item.Post.ID != quote || item.Post.Original != nil {
+				t.Fatal("a repeated page exposed the private original")
+			}
 		}
 		sbExec(t, p, "insert into private.global_account_bans(target_user_id,note) values($1,'scroll test')", f.viewer)
 		stage5RPC(t, f.viewer, "get_for_you_feed_v2", scrollArgs(session, "", 5), 400)

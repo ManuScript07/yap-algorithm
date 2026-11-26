@@ -23,6 +23,7 @@ import (
 
 const embeddingModel = "intfloat/multilingual-e5-small@614241f622f53c4eeff9890bdc4f31cfecc418b3:onnx-int8:query"
 const idlePollInterval = 500 * time.Millisecond
+const maxGatewayIdlePoll = 4 * time.Second
 
 // Back off independently per lane so a database outage does not turn every
 // idle poll into a new connection attempt, or synchronize retries across workers.
@@ -32,6 +33,7 @@ func nextFailureDelay(previous time.Duration) time.Duration {
 
 type config struct {
 	DSN, ModelURL                      string
+	GatewayURL, PublicKey, GatewayKey  string
 	Concurrency, BatchSize             int
 	DBMaxConns                         int
 	Once, RetryFailed, EnqueueBackfill bool
@@ -40,7 +42,31 @@ type config struct {
 	Vision                             bool
 }
 
+type recommendationProcessor struct {
+	repo    *postgres.IndexRepository
+	indexer application.BatchIndexer
+	ranker  application.Personalizer
+	cursor  int
+}
+
+func (p *recommendationProcessor) Once(ctx context.Context) (bool, error) {
+	cursor, refresh, index, err := p.repo.ClaimNext(ctx, p.cursor, p.indexer.Size)
+	if err != nil {
+		return false, err
+	}
+	p.cursor = cursor
+	if refresh != nil {
+		return true, p.ranker.Process(ctx, *refresh)
+	}
+	if len(index) > 0 {
+		return true, p.indexer.Process(ctx, index)
+	}
+	return false, nil
+}
+
 func run(ctx context.Context, options config) error {
+	ctx, stop := context.WithCancel(ctx)
+	defer stop()
 	dsn, modelURL, concurrency := options.DSN, options.ModelURL, options.Concurrency
 	once, retryFailed := options.Once, options.RetryFailed
 	if options.BatchSize < 1 || options.BatchSize > 8 {
@@ -50,7 +76,11 @@ func run(ctx context.Context, options config) error {
 		return errors.New("choose one maintenance action")
 	}
 
-	if dsn == "" {
+	useGateway := options.GatewayKey != ""
+	if useGateway && (dsn != "" || options.EnqueueBackfill || retryFailed) {
+		return errors.New("gateway mode requires no database URL or operator controls")
+	}
+	if !useGateway && dsn == "" {
 		return errors.New("DATABASE_URL is required")
 	}
 	if concurrency < 1 || concurrency > 8 {
@@ -63,7 +93,13 @@ func run(ctx context.Context, options config) error {
 	if connections < 1 || connections > 16 {
 		return errors.New("database pool must contain 1..16 connections")
 	}
-	repo, err := postgres.OpenIndexRepository(ctx, dsn, embeddingModel, int32(connections))
+	var repo *postgres.IndexRepository
+	var err error
+	if useGateway {
+		repo, err = postgres.OpenRecommendationGateway(ctx, options.GatewayURL, options.PublicKey, options.GatewayKey, embeddingModel)
+	} else {
+		repo, err = postgres.OpenIndexRepository(ctx, dsn, embeddingModel, int32(connections))
+	}
 	if err != nil {
 		return err
 	}
@@ -96,20 +132,32 @@ func run(ctx context.Context, options config) error {
 	scheduled := application.Personalizer{Repository: recommendations.Lane(1)}
 	var workers sync.WaitGroup
 	var failed atomic.Bool
+	var keyRejected atomic.Bool
 	for i := 0; i < concurrency; i++ {
 		workers.Add(1)
 		go func() {
 			defer workers.Done()
-			pipeline := application.Pipeline{Processors: []application.Processor{interactive, indexer, interactive, scheduled, backfill}}
+			var pipeline application.Processor = &application.Pipeline{
+				Processors: []application.Processor{interactive, indexer, interactive, scheduled, backfill},
+			}
+			if useGateway {
+				pipeline = &recommendationProcessor{repo: repo, indexer: indexer, ranker: interactive}
+			}
 			var failureDelay time.Duration
+			idleDelay := idlePollInterval
 			for ctx.Err() == nil {
 				jobCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
 				worked, err := pipeline.Once(jobCtx)
 				cancel()
+				if errors.Is(err, application.ErrStorageKeyRejected) {
+					keyRejected.Store(true)
+					stop()
+					return
+				}
 				if ctx.Err() != nil {
 					return
 				}
-				wait := idlePollInterval
+				wait := idleDelay
 				if err != nil {
 					failed.Store(true)
 					failureDelay = nextFailureDelay(failureDelay)
@@ -123,6 +171,11 @@ func run(ctx context.Context, options config) error {
 					slog.Warn("pipeline_job_failed", "sqlstate", code, "retry_in_ms", wait.Milliseconds())
 				} else {
 					failureDelay = 0
+					if worked {
+						idleDelay = idlePollInterval
+					} else if useGateway {
+						idleDelay = min(maxGatewayIdlePoll, idleDelay*2)
+					}
 				}
 				if once && (!worked || err != nil) {
 					return
@@ -139,6 +192,9 @@ func run(ctx context.Context, options config) error {
 	}
 	if once {
 		workers.Wait()
+		if keyRejected.Load() {
+			return application.ErrStorageKeyRejected
+		}
 		if failed.Load() {
 			return errors.New("one or more index jobs failed; see the private job queue")
 		}
@@ -156,6 +212,9 @@ func run(ctx context.Context, options config) error {
 		select {
 		case <-ctx.Done():
 			workers.Wait()
+			if keyRejected.Load() {
+				return application.ErrStorageKeyRejected
+			}
 			return nil
 		case <-diagnostics.C:
 			snapshot, err := recommendations.Diagnostics(ctx)
@@ -192,7 +251,12 @@ func main() {
 	if modelURL == "" {
 		modelURL = "http://127.0.0.1:8091"
 	}
-	if err := run(ctx, config{DSN: os.Getenv("DATABASE_URL"), ModelURL: modelURL, Concurrency: *concurrency, DBMaxConns: *dbMaxConns, BatchSize: *batchSize, Once: *once, RetryFailed: *retryFailed, EnqueueBackfill: *enqueueBackfill, BackfillAfter: *backfillAfter, BackfillLimit: *backfillLimit, Vision: os.Getenv("YAP_VISION_PILOT") == "1"}); err != nil {
+	if err := run(ctx, config{DSN: os.Getenv("DATABASE_URL"), ModelURL: modelURL,
+		GatewayURL: os.Getenv("SUPABASE_URL"), PublicKey: os.Getenv("SUPABASE_PUBLISHABLE_KEY"),
+		GatewayKey:  os.Getenv("RECOMMENDATION_GATEWAY_KEY"),
+		Concurrency: *concurrency, DBMaxConns: *dbMaxConns, BatchSize: *batchSize, Once: *once,
+		RetryFailed: *retryFailed, EnqueueBackfill: *enqueueBackfill, BackfillAfter: *backfillAfter,
+		BackfillLimit: *backfillLimit, Vision: os.Getenv("YAP_VISION_PILOT") == "1"}); err != nil {
 		slog.Error("worker_stopped", "error", err)
 		os.Exit(1)
 	}

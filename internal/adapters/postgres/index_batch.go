@@ -3,6 +3,7 @@ package postgres
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"time"
 
 	"yap-algorithm/internal/application"
@@ -10,6 +11,9 @@ import (
 )
 
 func (r *IndexRepository) ClaimBatch(ctx context.Context, kind string, limit int) ([]application.IndexJob, error) {
+	if r.gateway != nil {
+		return nil, errors.New("the gateway requires a combined job claim")
+	}
 	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 	rows, err := r.pool.Query(ctx, "select id,lease::text,post_id::text,post_version,text from recsys.claim_index_batch($1::uuid,$2::text,$3::text,$4::integer)", domain.UUID(), r.model, kind, limit)
@@ -41,6 +45,9 @@ func (r *IndexRepository) CompleteBatch(ctx context.Context, completions []appli
 		}
 		items = append(items, map[string]any{"id": completion.Job.ID, "lease": completion.Job.Lease, "vector": vector})
 	}
+	if r.gateway != nil {
+		return r.gateway.RecommendationOperation(ctx, "complete-index", map[string]any{"requested_payload": items}, nil)
+	}
 	body, err := json.Marshal(items)
 	if err != nil {
 		return err
@@ -54,6 +61,9 @@ func (r *IndexRepository) CompleteBatch(ctx context.Context, completions []appli
 // EnqueueBackfill scans one bounded UUID range. Existing live/leased jobs are
 // untouched; operators explicitly continue using the returned cursor.
 func (r *IndexRepository) EnqueueBackfill(ctx context.Context, after string, limit int) (json.RawMessage, error) {
+	if r.gateway != nil {
+		return nil, errors.New("backfill requires the operator database path")
+	}
 	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 	var cursor any

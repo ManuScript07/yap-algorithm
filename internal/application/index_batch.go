@@ -40,6 +40,11 @@ func (w BatchIndexer) Once(ctx context.Context) (bool, error) {
 	if err != nil || len(jobs) == 0 {
 		return false, err
 	}
+	return true, w.Process(ctx, jobs)
+}
+
+func (w BatchIndexer) Process(ctx context.Context, jobs []IndexJob) error {
+	var err error
 	texts := make([]string, 0, len(jobs))
 	for _, job := range jobs {
 		if job.Text != "" {
@@ -83,5 +88,5 @@ func (w BatchIndexer) Once(ctx context.Context) (bool, error) {
 			}
 		}
 	}
-	return true, err
+	return err
 }

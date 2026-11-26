@@ -18,11 +18,23 @@ func (r *RecommendationRepository) WithVision() *RecommendationRepository {
 }
 
 func (r *RecommendationRepository) loadVision(ctx context.Context, job application.RefreshJob, input *application.ProfileInput) {
-	ctx, cancel := context.WithTimeout(ctx, 400*time.Millisecond)
+	budget := 400 * time.Millisecond
+	if r.gateway != nil {
+		budget = 1200 * time.Millisecond
+	}
+	ctx, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
-	var raw []byte
-	if err := r.pool.QueryRow(ctx, "select recsys.load_vision_candidates($1::uuid,$2::uuid,$3::integer)",
-		job.UserID, job.Lease, input.Epoch).Scan(&raw); err != nil || len(raw) == 0 {
+	var raw json.RawMessage
+	var err error
+	if r.gateway != nil {
+		args := leaseArgs(job)
+		args["requested_epoch"] = input.Epoch
+		err = r.gateway.RecommendationOperation(ctx, "vision", args, &raw)
+	} else {
+		err = r.pool.QueryRow(ctx, "select recsys.load_vision_candidates($1::uuid,$2::uuid,$3::integer)",
+			job.UserID, job.Lease, input.Epoch).Scan(&raw)
+	}
+	if err != nil || len(raw) == 0 {
 		return
 	}
 	var result struct {

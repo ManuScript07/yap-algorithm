@@ -10,13 +10,16 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"yap-algorithm/internal/adapters/storage"
 	"yap-algorithm/internal/application"
 	"yap-algorithm/internal/domain"
 )
 
 type IndexRepository struct {
-	pool  *pgxpool.Pool
-	model string
+	pool                   *pgxpool.Pool
+	model                  string
+	gateway                *storage.WorkerGateway
+	gatewayPersonalization json.RawMessage
 }
 
 func connectionConfig(dsn string, connections int32) (*pgxpool.Config, error) {
@@ -70,7 +73,21 @@ func OpenIndexRepository(ctx context.Context, dsn, model string, connections int
 	return repo, nil
 }
 
-func (r *IndexRepository) Close() { r.pool.Close() }
+func (r *IndexRepository) Close() {
+	if r.gateway != nil {
+		r.gateway.Close()
+		return
+	}
+	r.pool.Close()
+}
+
+func validIndexContract(raw []byte, model string) bool {
+	var contract struct {
+		Version int    `json:"version"`
+		Model   string `json:"embedding_model"`
+	}
+	return json.Unmarshal(raw, &contract) == nil && contract.Version == 1 && contract.Model == model
+}
 
 func (r *IndexRepository) verify(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
@@ -89,11 +106,7 @@ func (r *IndexRepository) verify(ctx context.Context) error {
 	if err := r.pool.QueryRow(ctx, "select recsys.pipeline_contract()").Scan(&raw); err != nil {
 		return errors.New("Supabase pipeline migration is missing or inaccessible")
 	}
-	var contract struct {
-		Version int    `json:"version"`
-		Model   string `json:"embedding_model"`
-	}
-	if err := json.Unmarshal(raw, &contract); err != nil || contract.Version != 1 || contract.Model != r.model {
+	if !validIndexContract(raw, r.model) {
 		return errors.New("Supabase pipeline contract/model mismatch")
 	}
 	var excessive bool
@@ -106,6 +119,9 @@ func (r *IndexRepository) verify(ctx context.Context) error {
 }
 
 func (r *IndexRepository) Claim(ctx context.Context) (application.IndexJob, bool, error) {
+	if r.gateway != nil {
+		return application.IndexJob{}, false, errors.New("the gateway requires a combined job claim")
+	}
 	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 	var job application.IndexJob
@@ -118,6 +134,9 @@ func (r *IndexRepository) Claim(ctx context.Context) (application.IndexJob, bool
 }
 
 func (r *IndexRepository) Complete(ctx context.Context, job application.IndexJob, vector []float64) (bool, error) {
+	if r.gateway != nil {
+		return false, errors.New("the gateway requires batch completion")
+	}
 	var encoded any
 	if vector != nil {
 		value, err := domain.Vector(vector)
@@ -134,6 +153,11 @@ func (r *IndexRepository) Complete(ctx context.Context, job application.IndexJob
 }
 
 func (r *IndexRepository) Retry(ctx context.Context, job application.IndexJob) error {
+	if r.gateway != nil {
+		return r.gateway.RecommendationOperation(ctx, "retry-index", map[string]any{
+			"requested_job": job.ID, "requested_lease": job.Lease,
+		}, nil)
+	}
 	_, err := r.pool.Exec(ctx, "select recsys.retry_index_job($1::bigint,$2::uuid)", job.ID, job.Lease)
 	return err
 }
@@ -141,6 +165,9 @@ func (r *IndexRepository) Retry(ctx context.Context, job application.IndexJob) e
 func (r *IndexRepository) Cleanup(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
+	if r.gateway != nil {
+		return r.gateway.RecommendationOperation(ctx, "cleanup-index", nil, nil)
+	}
 	_, err := r.pool.Exec(ctx, "select recsys.cleanup_index_jobs()")
 	if err != nil {
 		return fmt.Errorf("cleanup index jobs: %w", err)
