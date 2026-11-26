@@ -73,10 +73,15 @@ func (c mediaHTTP) rpc(token, name string, payload any) (map[string]any, int) {
 
 func mediaImage(t testing.TB, width, height int, pngFormat bool) []byte {
 	t.Helper()
+	return patternedMediaImage(t, width, height, pngFormat, 0)
+}
+
+func patternedMediaImage(t testing.TB, width, height int, pngFormat bool, seed int) []byte {
+	t.Helper()
 	im := image.NewRGBA(image.Rect(0, 0, width, height))
 	for y := 0; y < height; y++ {
 		for x := 0; x < width; x++ {
-			im.SetRGBA(x, y, color.RGBA{uint8(x), uint8(y), uint8(x + y), 255})
+			im.SetRGBA(x, y, color.RGBA{uint8(x + seed), uint8(y + 3*seed), uint8(x + y + 5*seed), 255})
 		}
 	}
 	var out bytes.Buffer
