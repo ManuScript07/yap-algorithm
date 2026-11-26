@@ -98,6 +98,23 @@ class VisionTests(unittest.TestCase):
         queue.complete.assert_not_called()
 
     @unittest.skipUnless(os.name == "nt", "Windows DLL search path")
+    def test_gateway_gone_rejects_only_the_current_photo(self):
+        storage = PreparedStorage("http://127.0.0.1:55321", "sb_publishable_test", "", gateway_key="a" * 64)
+        photo_id = "ddbd9177-22f7-4e22-a5ad-713b05c4a846"
+        lease = "8f57239e-a641-4f97-820a-48d0a6df969e"
+        job = {"id": photo_id, "lease": lease, "space": "pinned", "sha256": "digest",
+               "path": "test/image.jpg", "bytes": 1}
+        queue, encoder = Mock(), Mock()
+        queue.claim.side_effect = [job, None]
+        missing = HTTPError("http://127.0.0.1:55321", 410, "gone", {}, None)
+        with patch.object(storage.client, "open", side_effect=missing):
+            worker = Worker(queue, storage, encoder, "pinned")
+            self.assertEqual(worker.once(), "rejected")
+            self.assertEqual(worker.once(), "idle")
+        queue.retry.assert_called_once_with(job, True)
+        queue.complete.assert_not_called()
+        encoder.images.assert_not_called()
+
     def test_cuda_prepares_the_process_search_path_for_packaged_cudnn(self):
         ort = Mock()
         with TemporaryDirectory() as folder, patch("vision.distribution") as distribution, patch.dict(os.environ):

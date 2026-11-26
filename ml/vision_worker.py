@@ -164,8 +164,13 @@ class PreparedStorage:
             req = Request(self.gateway + "/vision/" + photo_id, headers={**self.headers, "X-Feed-Lease": lease})
         else:
             req = Request(self.endpoint + "/storage/v1/object/authenticated/feed-media/" + path, headers=self.headers)
-        with self._open(req) as response:
-            data = response.read(size + 1)
+        try:
+            with self._open(req) as response:
+                data = response.read(size + 1)
+        except HTTPError as error:
+            if self.gateway and error.code == 410:
+                raise InvalidDerivative("prepared derivative no longer exists") from None
+            raise
         if len(data) != size:
             raise InvalidDerivative("prepared derivative size changed")
         return data

@@ -44,6 +44,30 @@ if ($Worker -eq 'media') {
     $info.Environment['YAP_VISION_PILOT'] = '1'
     $keyVariable = 'RECOMMENDATION_GATEWAY_KEY'
 }
+function Invoke-PilotVisionWorker([Diagnostics.ProcessStartInfo]$StartInfo) {
+    # Access violation and stack overflow from the native inference process.
+    $restartableCodes = @(0xC0000005, 0xC00000FD)
+    $restartDelays = @(5, 10, 20)
+
+    for ($attempt = 0; ; $attempt++) {
+        $process = [Diagnostics.Process]::Start($StartInfo)
+        try {
+            while (!$process.WaitForExit(500)) {}
+            $exitCode = $process.ExitCode
+        } finally {
+            if (!$process.HasExited) { $process.Kill($true); $process.WaitForExit() }
+            $process.Dispose()
+        }
+
+        if ($exitCode -notin $restartableCodes -or $attempt -ge $restartDelays.Count) {
+            return $exitCode
+        }
+        $delay = $restartDelays[$attempt]
+        Write-Warning "SigLIP2 exited with Windows status $exitCode. Restarting in $delay seconds."
+        Start-Sleep -Seconds $delay
+    }
+}
+
 $mediaLock = $null
 $lifetime = $null
 $ownsLock = $false
@@ -74,6 +98,8 @@ try {
         $GatewayKey = Read-Host "Gateway key for $Worker" -AsSecureString
     }
     $info.Environment[$keyVariable] = [Net.NetworkCredential]::new('', $GatewayKey).Password
+    if ($Worker -eq 'vision') { exit (Invoke-PilotVisionWorker $info) }
+
     $info.RedirectStandardOutput = $Unattended.IsPresent
     $info.CreateNoWindow = $Unattended.IsPresent
     if ($Unattended) {
