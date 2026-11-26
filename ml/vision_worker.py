@@ -320,6 +320,8 @@ def main():
         cleaned = last
         counts = Counter()
         processed = 0
+        idle_delay = 0.5
+        max_idle_delay = 4.0 if storage.gateway else idle_delay
         while True:
             status = worker.once()
             counts[status] += 1
@@ -336,7 +338,10 @@ def main():
             if done:
                 return
             if status == "idle":
-                time.sleep(0.5)
+                time.sleep(idle_delay)
+                idle_delay = min(max_idle_delay, idle_delay * 2)
+            else:
+                idle_delay = 0.5
 
 
 if __name__ == "__main__":

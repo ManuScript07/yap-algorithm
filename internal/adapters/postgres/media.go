@@ -52,13 +52,7 @@ func (r *MediaRepository) verify(ctx context.Context) error {
 	if err := r.pool.QueryRow(ctx, "select media.contract()").Scan(&raw); err != nil {
 		return errors.New("media migration missing or inaccessible")
 	}
-	var contract struct {
-		Version   int    `json:"version"`
-		Processor string `json:"processor"`
-		MaxBytes  int    `json:"max_bytes"`
-		Capacity  int    `json:"capacity_version"`
-	}
-	if json.Unmarshal(raw, &contract) != nil || contract.Version != 1 || contract.Processor != "jpeg-v1" || contract.MaxBytes != application.MaxPhotoBytes || contract.Capacity != 1 {
+	if !application.ValidMediaContract(raw) {
 		return errors.New("media processor contract mismatch")
 	}
 	return nil
@@ -98,8 +92,7 @@ func (r *MediaRepository) ClaimPhoto(ctx context.Context) (application.PhotoJob,
 }
 
 func (r *MediaRepository) CompletePhoto(ctx context.Context, job application.PhotoJob, photo application.PreparedPhoto) (bool, error) {
-	body, err := json.Marshal(map[string]any{"width": photo.Width, "height": photo.Height, "image_bytes": len(photo.Image),
-		"thumbnail_bytes": len(photo.Thumbnail), "sha256": photo.SHA256})
+	body, err := json.Marshal(photo.Result())
 	if err != nil {
 		return false, err
 	}

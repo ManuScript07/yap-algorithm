@@ -2,6 +2,7 @@ package application
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"time"
 )
@@ -27,18 +28,38 @@ type PreparedPhoto struct {
 	SHA256           string
 }
 
+func (p PreparedPhoto) Result() map[string]any {
+	return map[string]any{"width": p.Width, "height": p.Height, "image_bytes": len(p.Image),
+		"thumbnail_bytes": len(p.Thumbnail), "sha256": p.SHA256}
+}
+
+func ValidMediaContract(raw []byte) bool {
+	var contract struct {
+		Version   int    `json:"version"`
+		Processor string `json:"processor"`
+		MaxBytes  int    `json:"max_bytes"`
+		Capacity  int    `json:"capacity_version"`
+	}
+	return json.Unmarshal(raw, &contract) == nil && contract.Version == 1 &&
+		contract.Processor == "jpeg-v1" && contract.MaxBytes == MaxPhotoBytes && contract.Capacity == 1
+}
+
 type MediaCleanupJob struct {
 	Bucket string `json:"bucket"`
 	Path   string `json:"path"`
 	Lease  string `json:"lease"`
 }
 
-type MediaRepository interface {
-	ClaimPhoto(context.Context) (PhotoJob, bool, error)
+type MediaResults interface {
 	CompletePhoto(context.Context, PhotoJob, PreparedPhoto) (bool, error)
 	FailPhoto(context.Context, PhotoJob, bool) error
-	ClaimCleanup(context.Context) (MediaCleanupJob, bool, error)
 	CompleteCleanup(context.Context, MediaCleanupJob, bool) error
+}
+
+type MediaRepository interface {
+	MediaResults
+	ClaimPhoto(context.Context) (PhotoJob, bool, error)
+	ClaimCleanup(context.Context) (MediaCleanupJob, bool, error)
 	Maintenance(context.Context, bool) error
 }
 
@@ -63,36 +84,40 @@ func (p PhotoProcessor) Once(ctx context.Context) (bool, error) {
 	if err != nil || !found {
 		return false, err
 	}
-	data, err := p.Storage.DownloadSource(ctx, job)
+	return true, ProcessPhoto(ctx, p.Repository, p.Storage, p.Preparer, job)
+}
+
+func ProcessPhoto(ctx context.Context, results MediaResults, storage PhotoStorage, preparer PhotoPreparer, job PhotoJob) error {
+	data, err := storage.DownloadSource(ctx, job)
 	if err == nil && (len(data) != job.DeclaredBytes || len(data) > MaxPhotoBytes) {
 		err = ErrInvalidPhoto
 	}
 	var photo PreparedPhoto
 	if err == nil {
-		photo, err = p.Preparer.Prepare(ctx, data, job.DeclaredMIME)
+		photo, err = preparer.Prepare(ctx, data, job.DeclaredMIME)
 	}
 	if err == nil {
 		err = ctx.Err()
 	}
 	if err == nil {
-		err = p.Storage.UploadDerivatives(ctx, job, photo)
+		err = storage.UploadDerivatives(ctx, job, photo)
 	}
 	if err == nil {
-		_, err = p.Repository.CompletePhoto(ctx, job, photo)
+		_, err = results.CompletePhoto(ctx, job, photo)
 	}
-	if err != nil && ctx.Err() == nil {
+	if err != nil && ctx.Err() == nil && !errors.Is(err, ErrStorageKeyRejected) {
 		releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
-		releaseErr := p.Repository.FailPhoto(releaseCtx, job, errors.Is(err, ErrInvalidPhoto))
+		releaseErr := results.FailPhoto(releaseCtx, job, errors.Is(err, ErrInvalidPhoto))
 		cancel()
 		if releaseErr != nil {
-			return true, errors.Join(err, errors.New("photo lease release failed"))
+			return errors.Join(err, errors.New("photo lease release failed"))
 		}
 		// Invalid content is a terminal result, not a retryable worker outage.
 		if errors.Is(err, ErrInvalidPhoto) {
-			return true, nil
+			return nil
 		}
 	}
-	return true, err
+	return err
 }
 
 type MediaCleaner struct {
@@ -105,13 +130,20 @@ func (p MediaCleaner) Once(ctx context.Context) (bool, error) {
 	if err != nil || !found {
 		return false, err
 	}
-	err = p.Storage.DeleteObject(ctx, job)
+	return true, ProcessMediaCleanup(ctx, p.Repository, p.Storage, job)
+}
+
+func ProcessMediaCleanup(ctx context.Context, results MediaResults, storage PhotoStorage, job MediaCleanupJob) error {
+	err := storage.DeleteObject(ctx, job)
 	if ctx.Err() != nil {
-		return true, ctx.Err()
+		return ctx.Err()
 	}
-	completeErr := p.Repository.CompleteCleanup(ctx, job, err == nil)
+	if errors.Is(err, ErrStorageKeyRejected) {
+		return err
+	}
+	completeErr := results.CompleteCleanup(ctx, job, err == nil)
 	if completeErr != nil {
-		return true, errors.Join(err, completeErr)
+		return errors.Join(err, completeErr)
 	}
-	return true, err
+	return err
 }

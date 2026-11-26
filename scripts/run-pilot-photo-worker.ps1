@@ -8,25 +8,6 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
 $local = Join-Path $root '.local'
 $projectRef = 'xnvjuodcrujtpcvgjimg'
-if ($Worker -eq 'media') {
-    $connectionsPath = Join-Path $local 'pilot-photo-connections.dpapi'
-    if (!(Test-Path -LiteralPath $connectionsPath)) { throw 'Configure the pilot database logins first.' }
-    $connections = ConvertTo-SecureString ((Get-Content -Raw -LiteralPath $connectionsPath).Trim())
-    $dsn = ([Net.NetworkCredential]::new('', $connections).Password | ConvertFrom-Json -AsHashtable)[$Worker]
-    $db = [uri]$dsn
-    $expectedUser = "yap_pilot_${Worker}_pc.$projectRef"
-    $query = [Web.HttpUtility]::ParseQueryString($db.Query)
-    $expectedCa = Join-Path $local 'supabase-pilot-ca.crt'
-    if (@($query.AllKeys | Where-Object { $_ -notin @('sslmode','sslrootcert','connect_timeout') }).Count -gt 0 -or
-        !$query['sslrootcert'] -or [IO.Path]::GetFullPath($query['sslrootcert']) -ne [IO.Path]::GetFullPath($expectedCa)) {
-        throw 'Unexpected database connection options.'
-    }
-    if ($db.Scheme -ne 'postgresql' -or $db.Host -ne 'aws-0-eu-central-1.pooler.supabase.com' -or
-        $db.Port -ne 5432 -or $db.AbsolutePath -ne '/postgres' -or $db.UserInfo.Split(':')[0] -cne $expectedUser -or
-        $query['sslmode'] -cne 'verify-full' -or !(Test-Path -LiteralPath $query['sslrootcert'] -PathType Leaf)) {
-        throw 'Unexpected pilot database target or TLS settings.'
-    }
-}
 
 $info = [Diagnostics.ProcessStartInfo]::new()
 $info.WorkingDirectory = $root
@@ -42,7 +23,6 @@ $info.Environment['SUPABASE_URL'] = "https://$projectRef.supabase.co"
 if ($Worker -eq 'media') {
     $info.FileName = (Resolve-Path (Join-Path $local 'pilot-media-gateway-worker.exe')).Path
     $info.Environment['SUPABASE_PUBLISHABLE_KEY'] = $pub
-    $info.Environment['MEDIA_DATABASE_URL'] = $dsn
     $keyVariable = 'MEDIA_STORAGE_GATEWAY_KEY'
 } else {
     $info.FileName = (Resolve-Path (Join-Path $local '.venv-vision-cuda/Scripts/python.exe')).Path

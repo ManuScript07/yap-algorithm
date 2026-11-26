@@ -82,6 +82,8 @@ func (s *LeaseMedia) request(ctx context.Context, method, path, lease string, da
 	}
 	if method == http.MethodPut {
 		req.Header.Set("Content-Type", "image/jpeg")
+	} else if method == http.MethodPost {
+		req.Header.Set("Content-Type", "application/json")
 	}
 	response, err := s.client.Do(req)
 	if err != nil {
@@ -89,6 +91,14 @@ func (s *LeaseMedia) request(ctx context.Context, method, path, lease string, da
 	}
 	defer response.Body.Close()
 	if response.StatusCode == status && status == http.StatusOK {
+		if method == http.MethodPost {
+			const limit = 16 * 1024
+			body, err := io.ReadAll(io.LimitReader(response.Body, limit+1))
+			if err != nil || len(body) > limit {
+				return nil, errors.New("invalid media queue response")
+			}
+			return body, nil
+		}
 		return readPhoto(response.Body)
 	}
 	_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 4096))

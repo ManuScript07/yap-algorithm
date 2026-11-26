@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"image"
 	"image/color"
 	"image/jpeg"
@@ -11,6 +12,8 @@ import (
 	"io"
 	"mime/multipart"
 	"net/http"
+	"net/http/httptest"
+	"net/http/httputil"
 	"net/textproto"
 	"net/url"
 	"os"
@@ -20,6 +23,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -86,6 +90,25 @@ func mediaImage(t testing.TB, width, height int, pngFormat bool) []byte {
 		t.Fatal(err)
 	}
 	return out.Bytes()
+}
+
+func localMediaCommand(ctx context.Context, origin, publicKey string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, "go", "run", "./cmd/media-worker", "-once")
+	cmd.Dir = ".."
+	for _, entry := range os.Environ() {
+		name := strings.ToUpper(strings.SplitN(entry, "=", 2)[0])
+		if !strings.HasPrefix(name, "YAP_SUPABASE_") && name != "MEDIA_DATABASE_URL" && name != "MEDIA_STORAGE_TOKEN" && name != "MEDIA_STORAGE_GATEWAY_KEY" && name != "SUPABASE_URL" && name != "SUPABASE_PUBLISHABLE_KEY" {
+			cmd.Env = append(cmd.Env, entry)
+		}
+	}
+	if key := os.Getenv("YAP_TEST_MEDIA_GATEWAY_KEY"); key != "" {
+		cmd.Env = append(cmd.Env, "MEDIA_STORAGE_GATEWAY_KEY="+key)
+	} else {
+		cmd.Env = append(cmd.Env, "MEDIA_STORAGE_TOKEN="+os.Getenv("YAP_SUPABASE_MEDIA_TOKEN"),
+			"MEDIA_DATABASE_URL="+os.Getenv("YAP_SUPABASE_MEDIA_DSN"))
+	}
+	cmd.Env = append(cmd.Env, "SUPABASE_URL="+origin, "SUPABASE_PUBLISHABLE_KEY="+publicKey)
+	return cmd
 }
 
 func TestSupabaseLocalMedia(t *testing.T) {
@@ -217,23 +240,11 @@ func TestSupabaseLocalMedia(t *testing.T) {
 		if status < 300 || out["message"] != "photos_not_ready" {
 			t.Fatal("unprocessed photos were published")
 		}
-		cmd := exec.Command("go", "run", "./cmd/media-worker", "-once")
-		cmd.Dir = ".."
-		for _, entry := range os.Environ() {
-			name := strings.SplitN(entry, "=", 2)[0]
-			if !strings.HasPrefix(name, "YAP_SUPABASE_") && name != "MEDIA_DATABASE_URL" && name != "MEDIA_STORAGE_TOKEN" && name != "MEDIA_STORAGE_GATEWAY_KEY" && name != "SUPABASE_URL" && name != "SUPABASE_PUBLISHABLE_KEY" {
-				cmd.Env = append(cmd.Env, entry)
-			}
-		}
 		origin := c.url
-		if key := os.Getenv("YAP_TEST_MEDIA_GATEWAY_KEY"); key != "" {
+		if os.Getenv("YAP_TEST_MEDIA_GATEWAY_KEY") != "" {
 			origin = testStorageGatewayOrigin
-			cmd.Env = append(cmd.Env, "MEDIA_STORAGE_GATEWAY_KEY="+key)
-		} else {
-			cmd.Env = append(cmd.Env, "MEDIA_STORAGE_TOKEN="+os.Getenv("YAP_SUPABASE_MEDIA_TOKEN"))
 		}
-		cmd.Env = append(cmd.Env, "MEDIA_DATABASE_URL="+os.Getenv("YAP_SUPABASE_MEDIA_DSN"),
-			"SUPABASE_URL="+origin, "SUPABASE_PUBLISHABLE_KEY="+c.anon)
+		cmd := localMediaCommand(ctx, origin, c.anon)
 		if output, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("separate media worker: %v %s", err, output)
 		}
@@ -258,6 +269,58 @@ func TestSupabaseLocalMedia(t *testing.T) {
 		admin.QueryRow(ctx, "select count(*)from recsys.index_jobs where post_id=$1", publicPost).Scan(&indexed)
 		if indexed != 0 {
 			t.Fatal("photo-only post created a fake text embedding job")
+		}
+	})
+	t.Run("gateway_recovers_after_download_failure_and_lost_completion_response", func(t *testing.T) {
+		if os.Getenv("YAP_TEST_MEDIA_GATEWAY_KEY") == "" {
+			t.Skip("local Storage gateway required")
+		}
+		post := domain.UUID()
+		photoID := upload(post, jpegData, "image/jpeg")
+		gateway, _ := url.Parse(testStorageGatewayOrigin)
+		proxy := httputil.NewSingleHostReverseProxy(gateway)
+		var interrupted, lost atomic.Bool
+		const prefix = "/functions/v1/feed-worker-storage"
+		proxy.ModifyResponse = func(res *http.Response) error {
+			if res.Request.URL.Path == prefix+"/queue/media/complete" && res.StatusCode == http.StatusOK &&
+				lost.CompareAndSwap(false, true) {
+				return errors.New("simulated loss of the completion response")
+			}
+			return nil
+		}
+		proxy.ErrorHandler = func(w http.ResponseWriter, _ *http.Request, _ error) {
+			w.WriteHeader(http.StatusBadGateway)
+		}
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == prefix+"/source/"+photoID && interrupted.CompareAndSwap(false, true) {
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			}
+			proxy.ServeHTTP(w, r)
+		}))
+		defer server.Close()
+		runCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		defer cancel()
+		if _, err := localMediaCommand(runCtx, server.URL, c.anon).CombinedOutput(); err == nil || !interrupted.Load() {
+			t.Fatal("simulated download failure was missed")
+		}
+		var queued bool
+		if err := admin.QueryRow(ctx, "select state='queued' and lease is null and attempts=1 and available_at>now() from feed.photo_uploads where id=$1", photoID).Scan(&queued); err != nil || !queued {
+			t.Fatal("failed download did not release and defer the job")
+		}
+		sbExec(t, admin, "update feed.photo_uploads set available_at=now() where id=$1", photoID)
+		if _, err := localMediaCommand(runCtx, server.URL, c.anon).CombinedOutput(); err == nil || !lost.Load() {
+			t.Fatal("simulated lost completion response was missed")
+		}
+		if output, err := localMediaCommand(runCtx, server.URL, c.anon).CombinedOutput(); err != nil {
+			t.Fatalf("worker did not recover: %v %s", err, output)
+		}
+		var ready bool
+		if err := admin.QueryRow(ctx, "select state='ready' and attempts=2 and lease is null from feed.photo_uploads where id=$1", photoID).Scan(&ready); err != nil || !ready {
+			t.Fatal("lost response changed the committed photo or triggered duplicate preparation")
+		}
+		if _, status := c.rpc(ownerToken, "publish_feed_post", map[string]any{"requested_id": post, "requested_photos": []string{photoID}}); status != http.StatusOK {
+			t.Fatalf("recovered photo could not be published: %d", status)
 		}
 	})
 	t.Run("real_auth_media_and_e5_through_current_feed_contract", func(t *testing.T) {
