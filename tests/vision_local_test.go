@@ -261,6 +261,17 @@ func TestSupabaseLocalVision(t *testing.T) {
 	if err != nil {
 		t.Fatal("prepared derivative did not produce a vector", err)
 	}
+	if os.Getenv("YAP_TEST_VISION_GATEWAY_KEY") != "" {
+		var firstIndexed time.Time
+		if err := p.QueryRow(ctx, "select indexed_at from recsys.vision_embeddings where photo_id=$1", seed.photo).Scan(&firstIndexed); err != nil {
+			t.Fatal("first public photo was not indexed", err)
+		}
+		gap := indexed.Sub(firstIndexed)
+		if gap < 5*time.Second {
+			t.Fatalf("consecutive vision completions were not paced: %s", gap)
+		}
+		t.Logf("interval between real vision results through the gateway=%s", gap)
+	}
 	if err := p.QueryRow(ctx, "select count(*) from recsys.vision_embeddings where photo_id=$1", private.photo).Scan(&count); err != nil || count != 0 {
 		t.Fatal("private photo was indexed")
 	}

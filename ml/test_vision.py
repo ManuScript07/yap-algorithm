@@ -7,13 +7,16 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 from unittest.mock import MagicMock, Mock, patch
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 
 import numpy as np
 
 from benchmark_vision import compare_image_vectors, evaluate, fuse, photo_scores, scenarios
 from vision import CPU_PROVIDER, CUDA_PROVIDER, CudaUnavailable, MODELS, VisionEncoder, open_photo, preload_cuda_libraries, project
-from vision_worker import PostgresVisionQueue, PreparedStorage, VisionStorageKeyRejected, VisionTokenExpiring, Worker
+from vision_worker import (
+    PostgresVisionQueue, PreparedStorage, VisionStorageKeyRejected, VisionTokenExpiring, Worker,
+    gateway_retry_after, retry_gateway,
+)
 
 
 class VisionTests(unittest.TestCase):
@@ -23,14 +26,42 @@ class VisionTests(unittest.TestCase):
         response.__enter__.return_value.status = 204
         transient = HTTPError("http://127.0.0.1:55321", 502, "temporary", {}, None)
         with patch.object(storage, "_open", side_effect=[transient, response]) as probe:
-            with patch("vision_worker.time.sleep") as sleep:
-                storage.check()
+            with (patch("vision_worker.time.sleep") as sleep,
+                  patch("vision_worker.random.uniform", return_value=1)):
+                retry_gateway(storage.check, enabled=True)
             self.assertEqual(probe.call_count, 2)
-            sleep.assert_called_once_with(0.25)
+            sleep.assert_called_once_with(1)
         with patch.object(storage, "_open", side_effect=VisionStorageKeyRejected) as probe:
             with self.assertRaises(VisionStorageKeyRejected):
-                storage.check()
+                retry_gateway(storage.check, enabled=True)
             probe.assert_called_once()
+
+    def test_gateway_backoff_honors_retry_after_and_recovers(self):
+        throttled = HTTPError("https://example.org", 429, "busy", {"Retry-After": "17"}, None)
+        unavailable = HTTPError("https://example.org", 503, "busy", {}, None)
+        operation = Mock(side_effect=[throttled, URLError("DNS unavailable"), unavailable, "ready"])
+        with (patch("vision_worker.time.sleep") as sleep,
+              patch("vision_worker.random.uniform", return_value=1)):
+            self.assertEqual(retry_gateway(operation, enabled=True), "ready")
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [17, 2, 4])
+        date = HTTPError("https://example.org", 503, "busy",
+                         {"Retry-After": "Thu, 01 Jan 1970 00:01:00 GMT"}, None)
+        with patch("vision_worker.time.time", return_value=50):
+            self.assertEqual(gateway_retry_after(date), 10)
+
+    def test_gateway_transport_failure_does_not_immediately_send_another_request(self):
+        queue, storage = Mock(), Mock(gateway="http://127.0.0.1:55329")
+        queue.claim.return_value = {"id": "photo", "space": "pinned", "sha256": "hash",
+                                    "path": "photo/image.jpg", "bytes": 1}
+        busy = HTTPError("http://127.0.0.1:55329", 429, "busy", {}, None)
+        storage.read.side_effect = busy
+        worker = Worker(queue, storage, Mock(), "pinned")
+
+        with self.assertRaises(HTTPError):
+            worker.once()
+        queue.claim.assert_called_once()
+        queue.retry.assert_not_called()
+        queue.complete.assert_not_called()
 
     @unittest.skipUnless(os.name == "nt", "Windows DLL search path")
     def test_cuda_prepares_the_process_search_path_for_packaged_cudnn(self):

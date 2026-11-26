@@ -5,10 +5,13 @@ import argparse
 import base64
 from collections import Counter, OrderedDict
 from contextlib import contextmanager
+from email.utils import parsedate_to_datetime
 import hashlib
+from http.client import IncompleteRead
 import ipaddress
 import json
 import os
+import random
 import re
 import threading
 import time
@@ -35,6 +38,43 @@ class VisionStorageKeyRejected(ValueError):
 
 class InvalidDerivative(ValueError):
     pass
+
+
+def gateway_retry_after(error):
+    if isinstance(error, HTTPError):
+        if error.code not in (408, 429) and not 500 <= error.code <= 599:
+            return None
+        value = (error.headers.get("Retry-After", "") if error.headers else "").strip()
+        if not value or len(value) > 64:
+            return 0
+        if value.isascii() and value.isdecimal():
+            return min(300, int(value))
+        try:
+            retry_at = parsedate_to_datetime(value)
+            if retry_at.tzinfo is not None:
+                return min(300, max(0, retry_at.timestamp() - time.time()))
+        except (ValueError, OverflowError):
+            pass
+        return 0
+    if isinstance(error, (URLError, TimeoutError, ConnectionError, IncompleteRead)):
+        return 0
+    return None
+
+
+def retry_gateway(action, enabled):
+    delay = 1
+    while True:
+        try:
+            return action()
+        except Exception as error:
+            requested = gateway_retry_after(error) if enabled else None
+            if requested is None:
+                raise
+            wait = max(requested, delay * random.uniform(0.8, 1.0))
+            print(json.dumps({"gateway_retry_in_seconds": round(wait, 3),
+                              "error": type(error).__name__}), flush=True)
+            time.sleep(wait)
+            delay = min(30, delay * 2)
 
 
 def loopback(host):
@@ -104,20 +144,9 @@ class PreparedStorage:
     def check(self):
         if not self.gateway:
             return
-        for delay in (0, 0.25, 1):
-            if delay:
-                time.sleep(delay)
-            try:
-                with self._open(Request(self.gateway + "/ready/vision", headers=self.headers)) as response:
-                    if response.status != 204:
-                        raise ValueError("vision Storage gateway readiness check failed")
-                return
-            except HTTPError as error:
-                if error.code < 500 or delay == 1:
-                    raise
-            except (URLError, TimeoutError):
-                if delay == 1:
-                    raise
+        with self._open(Request(self.gateway + "/ready/vision", headers=self.headers)) as response:
+            if response.status != 204:
+                raise ValueError("vision Storage gateway readiness check failed")
 
     def require_valid_token(self):
         # Leave enough time for the 45-second lease to finish.
@@ -293,7 +322,11 @@ class Worker:
             # A revoked gateway key cannot release a lease. The queue will
             # reclaim this job after its original expiry.
             raise
-        except Exception:
+        except Exception as error:
+            if self.storage.gateway and gateway_retry_after(error) is not None:
+                # A claim or completion response can be lost. Wait without more
+                # requests; Supabase can recover the lease if it still exists.
+                raise
             self.queue.retry(job, False)
             return "retry"
 
@@ -316,32 +349,37 @@ def main():
     storage = PreparedStorage(os.environ.get("SUPABASE_URL", ""), os.environ.get("SUPABASE_ANON_KEY", ""),
                               os.environ.get("SUPABASE_VISION_TOKEN", ""),
                               gateway_key=os.environ.get("VISION_STORAGE_GATEWAY_KEY", ""))
-    storage.check()
+    gateway = bool(storage.gateway)
+    retry_gateway(storage.check, gateway)
     with configured_queue(storage) as queue:
-        contract = queue.contract()
+        contract = retry_gateway(queue.contract, gateway)
         if contract["space"] != space["id"] or contract["dimension"] != model.dimension:
             raise ValueError("Supabase vision contract mismatch")
+        # Keep a conservative interval during a rolling upgrade of the gateway.
+        claim_interval = contract.get("claim_interval_seconds", 5) if gateway else 0
+        if type(claim_interval) is not int or gateway and not 5 <= claim_interval <= 60:
+            raise ValueError("invalid vision claim interval")
         encoder = VisionEncoder(model, files, args.threads, device=args.device)
         worker = Worker(queue, storage, encoder, space["id"])
         ready = {"ready": True, "space": space["id"], "requested_device": args.device, "device": encoder.device}
         if encoder.cuda_fallback:
             ready["cuda_fallback"] = encoder.cuda_fallback
         print(json.dumps(ready), flush=True)
-        queue.maintenance()
+        retry_gateway(queue.maintenance, gateway)
         last = time.monotonic()
         cleaned = last
         counts = Counter()
         processed = 0
         idle_delay = 0.5
-        max_idle_delay = 4.0 if storage.gateway else idle_delay
+        max_idle_delay = 4.0 if gateway else idle_delay
         while True:
-            status = worker.once()
+            status = retry_gateway(worker.once, gateway)
             counts[status] += 1
             processed += status != "idle"
             done = args.max_jobs is not None and (status == "idle" or processed >= args.max_jobs)
             if done or time.monotonic() - last >= 5:
                 cleanup = time.monotonic() - cleaned >= 30
-                refreshed = queue.maintenance(cleanup)
+                refreshed = retry_gateway(lambda: queue.maintenance(cleanup), gateway)
                 if cleanup:
                     cleaned = time.monotonic()
                 print(json.dumps({"jobs": counts, "refreshes": refreshed}), flush=True)
@@ -354,6 +392,8 @@ def main():
                 idle_delay = min(max_idle_delay, idle_delay * 2)
             else:
                 idle_delay = 0.5
+                if claim_interval:
+                    time.sleep(claim_interval)
 
 
 if __name__ == "__main__":
