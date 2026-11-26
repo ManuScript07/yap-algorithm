@@ -1,6 +1,68 @@
+<p align="center">
+  <img src="assets/yap-wave.gif" width="240" alt="Анимированный логотип YAP">
+</p>
+
 # Yap Algorithm
 
 Внутренний рекомендательный сервис YapChat: Go, PostgreSQL/pgvector и локальная CPU-модель multilingual E5. Проект находится в разработке.
+
+## Запуск с нуля
+
+Этот сценарий рассчитан на Windows x64. Он поднимает отдельную PostgreSQL, текстовую модель E5, воркер и HTTP API с синтетическими публикациями. Для проверки достаточно CPU. Дополнительно можно подключить реальный Android-клиент и локальную Supabase по разделу [«Связка с приложением YapChat»](#связка-с-приложением-yapchat).
+
+1. Установите Git, PowerShell 7.2 или новее, Docker Desktop с Linux-контейнерами, Go 1.27.3 и `uv`. Запустите Docker Desktop. Для первой установки зависимостей, образа PostgreSQL и открытых весов E5 нужен интернет. Порты 55432, 8090 и 8091 должны быть свободны. [PowerShell](https://learn.microsoft.com/powershell/scripting/install/install-powershell-on-windows) · [Docker Desktop](https://docs.docker.com/desktop/setup/install/windows-install/) · [Go](https://go.dev/dl/) · [uv](https://docs.astral.sh/uv/getting-started/installation/)
+
+2. Откройте PowerShell 7 и выполните команды. При запуске из архива поставки откройте каталог `yap-algorithm` и начните с `uv python install`.
+
+   ```powershell
+   git clone --branch main https://github.com/ManuScript07/yap-algorithm.git yap-algorithm
+   Set-Location yap-algorithm
+   uv python install 3.12
+   uv venv --python 3.12 .venv
+   uv pip sync --python .venv/Scripts/python.exe ml/requirements.lock
+   $env:HF_HOME = Join-Path (Get-Location) '.cache/huggingface'
+   $env:HF_HUB_DISABLE_XET = '1'
+   .\.venv\Scripts\python.exe ml/model_artifacts.py prefetch-e5
+   .\scripts\local.ps1 -Action init
+   .\.venv\Scripts\python.exe scripts/seed.py --posts 200 --users 8
+   ```
+
+   `prefetch-e5` скачивает веса открытой модели и проверяет их контрольные суммы. `init` создаёт базы с тестовой схемой. Скрипт заполнения создаёт 8 тестовых читателей, 200 публикаций и `.local/corpus.json`. Доступ к облачной Supabase и её ключам для этого сценария не нужен.
+
+3. Откройте три окна PowerShell 7 в каталоге `yap-algorithm`. В первом запустите модель и дождитесь `"ready": true`. Модель загружается из проверенного локального кэша.
+
+   ```powershell
+   .\scripts\local.ps1 -Action model
+   ```
+
+   Во втором окне запустите воркер расчёта текстовых векторов.
+
+   ```powershell
+   .\scripts\local.ps1 -Action worker
+   ```
+
+   В третьем окне запустите HTTP API.
+
+   ```powershell
+   .\scripts\local.ps1 -Action api
+   ```
+
+4. Откройте ещё одно окно в корне репозитория и проверьте здоровье сервисов и выдачу ленты.
+
+   ```powershell
+   Invoke-RestMethod 'http://127.0.0.1:8091/healthz' | Select-Object embedding_model
+   Invoke-RestMethod 'http://127.0.0.1:8090/healthz'
+   $readerId = (Get-Content .local/corpus.json -Raw | ConvertFrom-Json).users[0].id
+   $page = Invoke-RestMethod 'http://127.0.0.1:8090/v1/feed?tab=for_you&limit=10' `
+       -Headers @{Authorization = "Bearer dev:$readerId"}
+   $page.items.Count
+   ```
+
+   Проверка должна вывести идентификатор E5, состояние API `ok` и число `10`. Тестовая авторизация `dev:` работает только в этом локальном прототипе.
+
+Если PowerShell блокирует локальные скрипты, разрешите запуск локальных файлов в текущем окне командой `Set-ExecutionPolicy -Scope Process RemoteSigned` и повторите команду.
+
+5. Чтобы остановить стенд, нажмите `Ctrl+C` в окнах API, воркера и модели. Затем выполните `docker compose stop` из корня репозитория. Данные сохранятся. Для повторного запуска выполните `init` и снова запустите три процесса.
 
 ## Текущий статус
 
@@ -9,7 +71,7 @@
 | Настоящая Supabase YapChat | Текст и фото, закрытый Storage, геометки, лайки, комментарии/ответы, репосты/цитаты, подписки, жалобы, персонализация и страницы «Для вас»/«Друзья»/«Рядом» через Supabase |
 | Изолированный прототип | Несколько источников кандидатов, профили интересов из взаимодействий, гибридное ранжирование, разнообразие, тестовый симулятор и исследовательское обучение |
 
-Асинхронная персонализация, три серверные ленты, жизненный цикл фото и социальные взаимодействия работают в локальной Supabase. Inbox, клиентский интерфейс и оценка/обучение моделей остаются следующими этапами. Облачное развёртывание пока не проверялось.
+Асинхронная персонализация, три серверные ленты, жизненный цикл фото и социальные взаимодействия работают в локальной Supabase. Inbox, клиентский интерфейс и оценка/обучение моделей остаются следующими этапами. Облачная связка E5 и SigLIP2 включена. Команды запуска, перезапуска и замены ключей описаны в [инструкции для оператора Windows](OPERATIONS.md).
 
 Клиент обращается к Supabase Auth/RPC и Storage. Внутренний `cmd/worker` забирает задания из той же PostgreSQL, вызывает модель и записывает производные векторы обратно. Клиентский HTTP API для этого worker отсутствует. Шлюзом и источником истины остаётся Supabase.
 
@@ -37,53 +99,55 @@ uv venv --python 3.12 .venv
 uv pip sync --python .venv/Scripts/python.exe ml/requirements.lock
 ```
 
-Используется `intfloat/multilingual-e5-small`, ревизия `614241f622f53c4eeff9890bdc4f31cfecc418b3`, ONNX int8, 384 измерения. При первом запуске скачиваются открытые веса; они не включены в репозиторий. GPU и платный модельный API не требуются.
+Используется `intfloat/multilingual-e5-small`, ревизия `614241f622f53c4eeff9890bdc4f31cfecc418b3`, ONNX int8, 384 измерения. До запуска модели скачайте веса через `prefetch-e5` из раздела «Запуск с нуля». GPU и платный модельный API не требуются.
 
-## Локальная Supabase YapChat
+## Связка с приложением YapChat
 
-Нужна работающая локальная Supabase основного приложения на портах API 54321 / PostgreSQL 54322 с каноническими миграциями `20261104195702_feed_recommendation_pipeline.sql`, `20261104213317_personalized_feed.sql`, `20261104225631_feed_media_pipeline.sql`, `20261105120329_feed_media_capacity.sql`, `20261105143118_feed_social_interactions.sql`, `20261105174213_feed_author_subscriptions.sql`, `20261105183530_asynchronous_recommendation_preparation.sql`, `20261105184444_nearby_post_feed.sql`, `20261105221243_optimize_bounded_feed_reads.sql`, `20261105235213_feed_feedback_history.sql` и `20261106143352_optimize_followed_author_reads.sql` из репозитория YapChat. Они зависят от существующих проверок и таблиц приложения. Worker не применяет миграции при запуске.
+Подготовьте Go, Python-окружение и веса E5 по разделу [«Запуск с нуля»](#запуск-с-нуля). Положите `Yap_chat` и `yap-algorithm` рядом и запустите локальную Supabase YapChat через `npm.cmd ci` и `supabase start` по инструкции клиента. Команда запуска применяет миграции из `Yap_chat/supabase/migrations`. Воркеры подключаются к портам 54321 и 54322. [README YapChat](https://github.com/ManuScript07/Yap-chat/tree/dev)
 
-Для исследовательского экспорта дополнительно нужна миграция `20261111135435_recommendation_dataset_capture.sql` из того же репозитория.
+Отдельную PostgreSQL прототипа для связки поднимать не требуется.
 
-```powershell
-$appRoot = 'D:/path/to/Yap_chat'
-./scripts/supabase-local.ps1 -Action setup -AppRoot $appRoot
-```
-
-Настройка создаёт ограниченный локальный логин и случайный пароль. Настройки остаются в игнорируемом `.local/`. Ключ Supabase `service_role` самому worker не нужен.
-
-В отдельных терминалах:
+Создайте ограниченные учётные данные для двух воркеров из корня `yap-algorithm`.
 
 ```powershell
-./scripts/local.ps1 -Action model
-# После сообщения ready, в другом терминале:
-./scripts/supabase-local.ps1 -Action worker
-# Обработать доступную очередь и завершиться:
-./scripts/supabase-local.ps1 -Action worker -Once
-# После устранения ошибки модели можно переотправить исчерпавшие попытки:
-./scripts/supabase-local.ps1 -Action worker -RetryFailed
-# Восстановить недостающие векторы: один ограниченный диапазон UUID, максимум 500 постов.
-./scripts/supabase-local.ps1 -Action worker -EnqueueBackfill -BackfillLimit 500
-# Продолжить с after_post из результата (если has_more=true):
-./scripts/supabase-local.ps1 -Action worker -EnqueueBackfill -BackfillAfter 'UUID_КУРСОРА'
+$appRoot = (Resolve-Path '..\Yap_chat').Path
+.\scripts\supabase-local.ps1 -Action setup -AppRoot $appRoot
+.\scripts\media-local.ps1 -Action setup -AppRoot $appRoot
 ```
 
-По умолчанию работают 2 задачи с максимум 4 SQL-соединениями. Для удалённого запуска `cmd/worker` принимает `DATABASE_URL` и внутренний `MODEL_URL`. Удалённая БД требует `sslmode=verify-full`. Локальные helper-скрипты принимают только локальные адреса.
+Скрипты берут параметры у локальной Supabase и сохраняют настройки в `.local/`. Секреты удалённого проекта для запуска не нужны. При истечении локального токена подготовки фото повторите `media-local.ps1 -Action setup` и перезапустите воркер.
+
+Запустите E5 через `.\scripts\local.ps1 -Action model`, если модель ещё не запущена. После готовности E5 запустите два воркера в отдельных окнах из корня `yap-algorithm`.
+
+```powershell
+# Окно воркера рекомендаций
+.\scripts\supabase-local.ps1 -Action worker
+# Окно воркера подготовки фото
+.\scripts\media-local.ps1 -Action worker
+```
+
+Запустите приложение по README YapChat и опубликуйте тестовый пост. Для автоматической проверки используйте отдельную пустую Supabase. Тест создаёт свои данные и запускает воркеры. Стенд работает на портах 55321 и 55322. Оставьте E5 запущенной и выполните команды из каталога `yap-algorithm`.
+
+```powershell
+$appRoot = (Resolve-Path '..\Yap_chat').Path
+.\scripts\stage7-supabase-local.ps1 -Action start -AppRoot $appRoot
+.\scripts\supabase-local.ps1 -Action setup -AppRoot $appRoot -Isolated
+.\scripts\media-local.ps1 -Action setup -AppRoot $appRoot -Isolated
+.\scripts\test-supabase-local.ps1 -AppRoot $appRoot -Isolated -WithModel -WithMedia `
+    -Run '^TestSupabaseLocal(Pipeline|Media)$'
+```
+
+После проверки выполните `.\scripts\stage7-supabase-local.ps1 -Action stop -AppRoot $appRoot`. Для локальной диагностики воркер рекомендаций также поддерживает `-Once`, `-RetryFailed` и `-EnqueueBackfill`. Пакет восстановления векторов ограничивается `-BackfillLimit 500`, следующая пачка принимает `-BackfillAfter` с UUID курсора.
+
+Для исследовательского экспорта данных используется миграция `20261111135435_recommendation_dataset_capture.sql` из того же репозитория. Для уже настроенного облачного развёртывания есть [отдельная инструкция оператора](OPERATIONS.md).
 
 ### Фото и геометки
 
-```powershell
-./scripts/media-local.ps1 -Action setup -AppRoot $appRoot
-./scripts/media-local.ps1 -Action worker
-# Обработать доступные фото и удаления, затем завершиться:
-./scripts/media-local.ps1 -Action worker -Once
-```
-
-Медиа использует отдельный логин БД и JWT с ролью `yap_feed_media_worker`, ограниченной Storage RLS. Ключ `service_role` и секрет подписи JWT обработчику не передаются. Локальный setup выдаёт токен на 7 дней; для продления повторите setup и перезапустите процесс. Конфигурация остаётся в `.local/`. Для удалённого запуска нужны `MEDIA_DATABASE_URL`, `SUPABASE_URL`, `SUPABASE_PUBLISHABLE_KEY` и заранее выпущенный `MEDIA_STORAGE_TOKEN` этой роли. URL Storage требует HTTPS, БД — проверенного TLS. Выпуск и ротация удалённой идентичности требуют отдельной настройки окружения; локальный helper туда не подключается.
+Для локального запуска используйте `media-local.ps1` из раздела выше. Скрипт создаёт ограниченный логин и JWT роли `yap_feed_media_worker` на семь дней. Разрешения Storage ограничены RLS.
 
 По умолчанию работает одна медиа-задача на процесс, максимум — две. Общие SQL-слоты допускают не больше двух одновременных обработок фото между всеми процессами. Декодирование ограничено 20 мегапикселями и стороной 8192; качественное масштабирование требует отдельного бюджета памяти. На небольшом VPS начните с одной задачи и измерьте память на своём корпусе. Медиа не занимает очередь семантической индексации.
 
-Порядок для будущего клиента через существующую Supabase-сессию:
+Клиент использует следующую последовательность с действующей Supabase-сессией.
 
 1. `reserve_feed_photo(post_id, photo_id, bytes, MIME)` возвращает точный путь в закрытом `feed-uploads`. Сохраните UUID и исходные параметры для повторов.
 2. Загрузите JPEG/PNG до 5 МиБ обычным `storage.from(bucket).upload(path, bytes, upsert: false)` с объявленным MIME. Оригинал нельзя читать, копировать, перемещать или подписывать.
@@ -248,24 +312,15 @@ go vet ./...
 
 ## Изолированный рекомендательный прототип
 
-Он работает отдельно от настоящей Supabase, на PostgreSQL 55432. Его тестовые миграции находятся в `tests/fixtures/migrations`: их нельзя переносить поверх основной базы приложения. Единственная каноническая история общей Supabase находится в `Yap_chat/supabase/migrations`.
+Стенд из [раздела «Запуск с нуля»](#запуск-с-нуля) работает на своей PostgreSQL на порту 55432. Миграции `tests/fixtures/migrations` нужны только изолированному прототипу. Канонические миграции приложения находятся в `Yap_chat/supabase/migrations`.
+
+После запуска стенда можно отправить один раунд синтетических взаимодействий через HTTP API:
 
 ```powershell
-./scripts/local.ps1 -Action init
-./scripts/local.ps1 -Action seed -Posts 1000
-# В отдельных терминалах: model, worker, api
-./scripts/local.ps1 -Action model
-./scripts/local.ps1 -Action worker
-./scripts/local.ps1 -Action api
-# После запуска:
-./scripts/local.ps1 -Action simulate -Rounds 3
-./scripts/local.ps1 -Action test
+.\.venv\Scripts\python.exe scripts/simulate.py --rounds 1
 ```
 
-HTTP-контракт прототипа находится в `api/openapi.yaml`, API доступен только для fixture-базы. Корпус и тестовые идентичности остаются в `.local/`. Обучение и сравнение методов исследовательские; синтетическая метрика не подтверждает качество рекомендаций для реальных людей.
-
-Локальные отчёты, планы, граф знаний, корпуса, модельные артефакты и секреты исключены из публикации.
-
+HTTP-контракт находится в `api/openapi.yaml`. Результаты симуляции сохраняются в `output/simulation.json`. Синтетические метрики не отражают качество рекомендаций для реальных людей.
 
 ## Асинхронная подготовка и версии
 
